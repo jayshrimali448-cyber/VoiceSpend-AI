@@ -6,28 +6,34 @@ import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
 import {
-  PLAN_AMOUNT_INR,
-  activateVerifiedSubscription,
-  addExpense,
-  computeAccessState,
-  createSession,
-  createUser,
-  deleteExpense,
-  deleteSession,
-  findUserByEmail,
-  findUserByRazorpaySubId,
-  getMonthlySummary,
-  getUserBySessionToken,
-  listExpenses,
-  listPayments,
-  markSubscriptionCancelled,
-  markSubscriptionHalted,
-  setPendingRazorpaySubscription,
-  toPublicUser,
-  updateUserSettings,
-  verifyPassword,
+  activatePaidSubscription,
+  adminUpdateAccount,
+  createSupportTicket,
+  deleteBillingDataForUser,
+  downgradeAccountToFree,
+  ensureBillingAccount,
+  findAccountByRazorpaySubId,
+  getAdminOverview,
+  getEffectivePlanId,
+  incrementVoiceUsage,
+  listAllAccounts,
+  listAllPayments,
+  listAllTickets,
+  listUserPayments,
+  markAccountCancelled,
+  markAccountHalted,
+  recordFailedPayment,
+  setPendingSubscription,
+  updateTicketStatus,
 } from './server/db.ts';
-import { parseMultilingualVoiceCommand, runExpenseChat } from './server/gemini.ts';
+import { verifyFirebaseIdToken, type VerifiedFirebaseUser } from './server/firebaseAuth.ts';
+import {
+  parseMultilingualVoiceCommand,
+  runMoneyAdvisor,
+  scanBillReceipt,
+  transcribeAudioClip,
+  type FinancialSnapshot,
+} from './server/gemini.ts';
 import {
   cancelRazorpaySubscription,
   createRazorpaySubscription,
@@ -35,12 +41,12 @@ import {
   getRazorpayConfigStatus,
   verifyRazorpayPaymentSignature,
   verifyRazorpayWebhookSignature,
+  type PaidPlanId,
 } from './server/razorpay.ts';
-import type { UserRecord } from './server/types.ts';
+import { PLAN_CATALOG, type PlanId } from './server/types.ts';
 
 interface AuthRequest extends Request {
-  user?: UserRecord;
-  sessionToken?: string;
+  firebaseUser?: VerifiedFirebaseUser;
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -49,7 +55,6 @@ const isProduction = process.env.NODE_ENV === 'production';
 const app = express();
 app.set('trust proxy', 1);
 
-// Basic security headers
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -72,8 +77,8 @@ app.post(
       const event = JSON.parse(rawBody.toString('utf8')) as {
         event?: string;
         payload?: {
-          subscription?: { entity?: { id?: string; current_end?: number; status?: string } };
-          payment?: { entity?: { id?: string; amount?: number; currency?: string; method?: string } };
+          subscription?: { entity?: { id?: string; current_end?: number; notes?: { planId?: string } } };
+          payment?: { entity?: { id?: string; amount?: number; currency?: string; method?: string; error_description?: string } };
         };
       };
 
@@ -85,26 +90,41 @@ app.post(
         return;
       }
 
-      const user = findUserByRazorpaySubId(subId);
-      if (!user) {
+      const account = findAccountByRazorpaySubId(subId);
+      if (!account) {
         res.json({ received: true });
         return;
       }
 
+      const planIdRaw = subEntity?.notes?.planId || account.pendingPlanId || account.planId;
+      const planId: PlanId =
+        planIdRaw === 'pro_monthly' || planIdRaw === 'pro_quarterly' || planIdRaw === 'pro_yearly'
+          ? planIdRaw
+          : 'pro_monthly';
+
       if (event.event === 'subscription.charged' && payEntity?.id) {
-        await activateVerifiedSubscription({
-          userId: user.id,
+        await activatePaidSubscription({
+          uid: account.uid,
+          planId,
           razorpayPaymentId: payEntity.id,
           razorpaySubscriptionId: subId,
           method: payEntity.method || 'UPI / Razorpay',
           periodEndMs: subEntity?.current_end ? subEntity.current_end * 1000 : undefined,
-          amount: payEntity.amount ? Math.round(payEntity.amount / 100) : PLAN_AMOUNT_INR,
+          amount: payEntity.amount ? Math.round(payEntity.amount / 100) : PLAN_CATALOG[planId].priceInr,
           currency: payEntity.currency || 'INR',
         });
+      } else if (event.event === 'payment.failed' && payEntity?.id) {
+        await recordFailedPayment({
+          uid: account.uid,
+          planId,
+          razorpayPaymentId: payEntity.id,
+          razorpaySubscriptionId: subId,
+          errorReason: payEntity.error_description || 'Payment failed',
+        });
       } else if (event.event === 'subscription.cancelled') {
-        await markSubscriptionCancelled(user.id);
+        await markAccountCancelled(account.uid);
       } else if (event.event === 'subscription.halted') {
-        await markSubscriptionHalted(user.id);
+        await markAccountHalted(account.uid);
       }
 
       res.json({ received: true });
@@ -115,255 +135,363 @@ app.post(
   }
 );
 
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '8mb' }));
 
-// Simple per-IP in-memory rate limiter for auth routes
-const authAttempts = new Map<string, { count: number; resetAt: number }>();
-function authRateLimit(req: Request, res: Response, next: NextFunction) {
-  const ip = req.ip || 'unknown';
-  const now = Date.now();
-  const entry = authAttempts.get(ip);
-  if (!entry || entry.resetAt < now) {
-    authAttempts.set(ip, { count: 1, resetAt: now + 60_000 });
+// Per-IP rate limiting for sensitive endpoints
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+function rateLimit(maxPerMin: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = `${req.ip || 'unknown'}:${req.path}`;
+    const now = Date.now();
+    const entry = rateBuckets.get(ip);
+    if (!entry || entry.resetAt < now) {
+      rateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+      next();
+      return;
+    }
+    if (entry.count >= maxPerMin) {
+      res.status(429).json({ error: 'TOO_MANY_REQUESTS' });
+      return;
+    }
+    entry.count += 1;
     next();
-    return;
-  }
-  if (entry.count >= 25) {
-    res.status(429).json({ error: 'TOO_MANY_REQUESTS' });
-    return;
-  }
-  entry.count += 1;
-  next();
+  };
 }
 
-function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
+async function requireFirebaseAuth(req: AuthRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization || '';
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   if (!match) {
     res.status(401).json({ error: 'UNAUTHORIZED' });
     return;
   }
-  const token = match[1].trim();
-  const user = getUserBySessionToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'UNAUTHORIZED' });
-    return;
+  try {
+    const user = await verifyFirebaseIdToken(match[1].trim());
+    req.firebaseUser = user;
+    next();
+  } catch {
+    res.status(401).json({ error: 'INVALID_TOKEN' });
   }
-  req.user = user;
-  req.sessionToken = token;
-  next();
 }
 
-function requireActiveAccess(req: AuthRequest, res: Response, next: NextFunction) {
-  if (!req.user) {
-    res.status(401).json({ error: 'UNAUTHORIZED' });
-    return;
-  }
-  const access = computeAccessState(req.user);
-  if (!access.hasAccess) {
-    res.status(402).json({
-      error: 'SUBSCRIPTION_REQUIRED',
-      access,
-    });
+function requireAdmin(req: AuthRequest, res: Response, next: NextFunction) {
+  if (!req.firebaseUser?.isAdmin) {
+    res.status(403).json({ error: 'ADMIN_REQUIRED' });
     return;
   }
   next();
 }
 
 // Validation schemas
-const languageSchema = z.enum(['en', 'mr', 'hi']);
-const categorySchema = z.enum([
-  'food',
-  'transport',
-  'groceries',
-  'bills',
-  'shopping',
-  'health',
-  'entertainment',
-  'education',
-  'other',
-]);
+const languageSchema = z.enum(['mr', 'hi', 'en', 'gu', 'ta', 'te', 'kn', 'bn', 'ml', 'pa']);
+const paidPlanSchema = z.enum(['pro_monthly', 'pro_quarterly', 'pro_yearly']);
+const planSchema = z.enum(['free', 'pro_monthly', 'pro_quarterly', 'pro_yearly']);
 
-const registerSchema = z.object({
-  name: z.string().trim().min(2).max(80),
-  email: z.string().trim().email().max(160),
-  password: z.string().min(6).max(128),
-  language: languageSchema.optional().default('en'),
-});
-
-const loginSchema = z.object({
-  email: z.string().trim().email().max(160),
-  password: z.string().min(1).max(128),
-});
-
-const settingsSchema = z.object({
-  language: languageSchema.optional(),
-  monthlyBudget: z.number().finite().min(0).max(10_000_000).optional(),
-  name: z.string().trim().min(2).max(80).optional(),
-});
-
-const createExpenseSchema = z.object({
-  amount: z.number().finite().positive().max(10_000_000),
-  category: categorySchema,
-  description: z.string().trim().min(1).max(200),
-  rawSpeech: z.string().trim().max(500).nullable().optional(),
-  language: languageSchema.optional(),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-});
-
-const voiceParseSchema = z.object({
-  text: z.string().trim().min(1).max(500),
-  language: languageSchema.optional(),
-});
-
-const aiChatSchema = z.object({
-  message: z.string().trim().min(1).max(600),
-  language: languageSchema.optional(),
-  history: z
+const snapshotSchema = z.object({
+  monthLabel: z.string().max(40),
+  monthlyIncome: z.number().finite().min(0),
+  monthlyExpenses: z.number().finite().min(0),
+  lastMonthExpenses: z.number().finite().min(0),
+  totalSavings: z.number().finite(),
+  monthlyBudget: z.number().finite().min(0),
+  remainingBudget: z.number().finite(),
+  byCategory: z.record(z.string(), z.number().finite()),
+  recentExpenses: z
     .array(
       z.object({
-        role: z.enum(['user', 'assistant']),
-        text: z.string().max(1000),
+        description: z.string().max(200),
+        amount: z.number().finite(),
+        category: z.string().max(40),
+        date: z.string().max(20),
+        paymentMethod: z.string().max(40),
       })
     )
-    .max(12)
-    .optional()
+    .max(30)
+    .default([]),
+  recentIncome: z
+    .array(
+      z.object({
+        description: z.string().max(200),
+        amount: z.number().finite(),
+        source: z.string().max(40),
+        date: z.string().max(20),
+      })
+    )
+    .max(20)
+    .default([]),
+  upcomingReminders: z
+    .array(
+      z.object({
+        title: z.string().max(120),
+        amount: z.number().finite(),
+        dueDate: z.string().max(20),
+      })
+    )
+    .max(20)
+    .default([]),
+  goalsSummary: z
+    .array(
+      z.object({
+        title: z.string().max(120),
+        currentAmount: z.number().finite(),
+        targetAmount: z.number().finite(),
+        targetDate: z.string().max(20),
+      })
+    )
+    .max(20)
     .default([]),
 });
 
-const createSubSchema = z.object({
-  termsAccepted: z.literal(true),
+// ================= PUBLIC ROUTES =================
+
+app.get('/api/plans', (_req, res) => {
+  res.json({
+    plans: Object.values(PLAN_CATALOG),
+    razorpay: getRazorpayConfigStatus(),
+  });
 });
 
-const verifySubSchema = z.object({
-  razorpay_payment_id: z.string().trim().min(4).max(120),
-  razorpay_subscription_id: z.string().trim().min(4).max(120),
-  razorpay_signature: z.string().trim().min(16).max(256),
-});
-
-// ================= AUTH ROUTES =================
-
-app.post('/api/auth/register', authRateLimit, async (req: Request, res: Response) => {
-  const parsed = registerSchema.safeParse(req.body);
+app.post('/api/contact', rateLimit(10), async (req: Request, res: Response) => {
+  const schema = z.object({
+    name: z.string().trim().min(2).max(100),
+    email: z.string().trim().email().max(160),
+    subject: z.string().trim().min(2).max(160),
+    message: z.string().trim().min(5).max(2000),
+  });
+  const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'INVALID_INPUT' });
+    return;
+  }
+  const ticket = await createSupportTicket({ uid: null, ...parsed.data });
+  res.status(201).json({ ok: true, id: ticket.id });
+});
+
+// ================= AUTH & SUBSCRIPTION =================
+
+app.get('/api/subscription/status', requireFirebaseAuth, async (req: AuthRequest, res: Response) => {
+  const user = req.firebaseUser!;
+  const account = await ensureBillingAccount({
+    uid: user.uid,
+    email: user.email,
+    name: user.name,
+  });
+  const effectivePlan = getEffectivePlanId(account);
+  res.json({
+    isAdmin: user.isAdmin,
+    effectivePlan,
+    planDetails: PLAN_CATALOG[effectivePlan],
+    account: {
+      uid: account.uid,
+      planId: account.planId,
+      status: account.status,
+      startedAt: account.startedAt,
+      expiresAt: account.expiresAt,
+      voiceCount: account.voiceCount,
+      voiceLimit: PLAN_CATALOG[effectivePlan].maxVoicePerMonth,
+      suspended: account.suspended,
+    },
+    payments: listUserPayments(user.uid),
+    razorpay: getRazorpayConfigStatus(),
+    catalog: Object.values(PLAN_CATALOG),
+  });
+});
+
+app.post('/api/subscription/create', requireFirebaseAuth, rateLimit(10), async (req: AuthRequest, res: Response) => {
+  const schema = z.object({
+    planId: paidPlanSchema,
+    termsAccepted: z.literal(true),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'INVALID_INPUT' });
+    return;
+  }
+
+  const user = req.firebaseUser!;
+  await ensureBillingAccount({ uid: user.uid, email: user.email, name: user.name });
+  const config = getRazorpayConfigStatus();
+  if (!config.keyConfigured || !config.configuredPlans[parsed.data.planId as PaidPlanId]) {
+    res.status(503).json({
+      error: 'RAZORPAY_NOT_CONFIGURED',
+      missingEnvVars: config.missingEnvVars,
+    });
+    return;
+  }
+
+  try {
+    const subscription = await createRazorpaySubscription({
+      userId: user.uid,
+      email: user.email,
+      name: user.name,
+      planId: parsed.data.planId,
+    });
+    await setPendingSubscription(user.uid, subscription.id, parsed.data.planId);
+    res.json({
+      subscriptionId: subscription.id,
+      keyId: process.env.RAZORPAY_KEY_ID,
+      plan: PLAN_CATALOG[parsed.data.planId],
+      currency: 'INR',
+      userEmail: user.email,
+      userName: user.name,
+    });
+  } catch (err) {
+    console.error('Razorpay create error:', err);
+    res.status(502).json({ error: 'RAZORPAY_CREATE_FAILED' });
+  }
+});
+
+app.post('/api/subscription/verify', requireFirebaseAuth, rateLimit(15), async (req: AuthRequest, res: Response) => {
+  const schema = z.object({
+    planId: paidPlanSchema,
+    razorpay_payment_id: z.string().trim().min(4).max(120),
+    razorpay_subscription_id: z.string().trim().min(4).max(120),
+    razorpay_signature: z.string().trim().min(16).max(256),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'INVALID_INPUT' });
+    return;
+  }
+
+  const user = req.firebaseUser!;
+  const account = await ensureBillingAccount({ uid: user.uid, email: user.email, name: user.name });
+  if (account.razorpaySubscriptionId !== parsed.data.razorpay_subscription_id) {
+    res.status(403).json({ error: 'SUBSCRIPTION_MISMATCH' });
+    return;
+  }
+
+  const valid = verifyRazorpayPaymentSignature({
+    razorpayPaymentId: parsed.data.razorpay_payment_id,
+    razorpaySubscriptionId: parsed.data.razorpay_subscription_id,
+    razorpaySignature: parsed.data.razorpay_signature,
+  });
+
+  if (!valid) {
+    await recordFailedPayment({
+      uid: user.uid,
+      planId: parsed.data.planId,
+      razorpayPaymentId: parsed.data.razorpay_payment_id,
+      razorpaySubscriptionId: parsed.data.razorpay_subscription_id,
+      errorReason: 'Invalid HMAC payment signature',
+    });
+    res.status(400).json({ error: 'INVALID_PAYMENT_SIGNATURE' });
+    return;
+  }
+
+  try {
+    const payment = await fetchRazorpayPayment(parsed.data.razorpay_payment_id);
+    if (payment.status !== 'captured' && payment.status !== 'authorized') {
+      await recordFailedPayment({
+        uid: user.uid,
+        planId: parsed.data.planId,
+        razorpayPaymentId: payment.id,
+        razorpaySubscriptionId: parsed.data.razorpay_subscription_id,
+        errorReason: payment.error_description || `Payment status: ${payment.status}`,
+      });
+      res.status(400).json({ error: 'PAYMENT_NOT_CAPTURED' });
+      return;
+    }
+
+    const result = await activatePaidSubscription({
+      uid: user.uid,
+      planId: parsed.data.planId,
+      razorpayPaymentId: payment.id,
+      razorpaySubscriptionId: parsed.data.razorpay_subscription_id,
+      method: payment.method || 'UPI / Razorpay',
+      amount: Math.round(payment.amount / 100),
+      currency: payment.currency || 'INR',
+    });
+
+    res.json({
+      verified: true,
+      effectivePlan: getEffectivePlanId(result.account),
+      payment: result.payment,
+      payments: listUserPayments(user.uid),
+    });
+  } catch (err) {
+    console.error('Payment verify error:', err);
+    res.status(502).json({ error: 'PAYMENT_VERIFICATION_FAILED' });
+  }
+});
+
+app.post('/api/subscription/cancel', requireFirebaseAuth, async (req: AuthRequest, res: Response) => {
+  const user = req.firebaseUser!;
+  const account = await ensureBillingAccount({ uid: user.uid, email: user.email, name: user.name });
+  if (getEffectivePlanId(account) === 'free') {
+    res.status(400).json({ error: 'NO_ACTIVE_SUBSCRIPTION' });
     return;
   }
   try {
-    const user = await createUser(parsed.data);
-    const token = await createSession(user.id);
-    res.status(201).json({ token, user: toPublicUser(user) });
-  } catch (err) {
-    if (err instanceof Error && err.message === 'EMAIL_EXISTS') {
-      res.status(409).json({ error: 'EMAIL_EXISTS' });
-      return;
+    if (account.razorpaySubscriptionId) {
+      await cancelRazorpaySubscription(account.razorpaySubscriptionId);
     }
-    console.error('Register error:', err);
-    res.status(500).json({ error: 'SERVER_ERROR' });
+    const updated = await markAccountCancelled(user.uid);
+    res.json({ ok: true, status: updated?.status, expiresAt: updated?.expiresAt });
+  } catch (err) {
+    console.error('Cancel error:', err);
+    res.status(502).json({ error: 'CANCEL_FAILED' });
   }
 });
 
-app.post('/api/auth/login', authRateLimit, async (req: Request, res: Response) => {
-  const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'INVALID_INPUT' });
-    return;
+app.post('/api/subscription/downgrade', requireFirebaseAuth, async (req: AuthRequest, res: Response) => {
+  const user = req.firebaseUser!;
+  const account = await ensureBillingAccount({ uid: user.uid, email: user.email, name: user.name });
+  if (account.razorpaySubscriptionId) {
+    try {
+      await cancelRazorpaySubscription(account.razorpaySubscriptionId);
+    } catch {
+      // Keep proceeding to downgrade locally after notifying user
+    }
   }
-  const user = findUserByEmail(parsed.data.email);
-  if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
-    res.status(401).json({ error: 'INVALID_CREDENTIALS' });
-    return;
-  }
-  const token = await createSession(user.id);
-  res.json({ token, user: toPublicUser(user) });
+  await downgradeAccountToFree(user.uid);
+  res.json({ ok: true, effectivePlan: 'free' });
 });
 
-app.post('/api/auth/logout', requireAuth, async (req: AuthRequest, res: Response) => {
-  if (req.sessionToken) {
-    await deleteSession(req.sessionToken);
-  }
+app.delete('/api/account/billing', requireFirebaseAuth, async (req: AuthRequest, res: Response) => {
+  await deleteBillingDataForUser(req.firebaseUser!.uid);
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthRequest, res: Response) => {
-  res.json({ user: toPublicUser(req.user!) });
-});
+// ================= AI ENDPOINTS (SERVER-SIDE GEMINI) =================
 
-// ================= USER SETTINGS =================
-
-app.patch('/api/settings', requireAuth, async (req: AuthRequest, res: Response) => {
-  const parsed = settingsSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'INVALID_INPUT' });
-    return;
-  }
-  const updated = await updateUserSettings(req.user!.id, parsed.data);
-  if (!updated) {
-    res.status(404).json({ error: 'NOT_FOUND' });
-    return;
-  }
-  res.json({ user: toPublicUser(updated) });
-});
-
-// ================= EXPENSES =================
-// Reading expense history stays allowed even after trial expires so records remain safe.
-
-app.get('/api/expenses', requireAuth, (req: AuthRequest, res: Response) => {
-  const expenses = listExpenses(req.user!.id);
-  const summary = getMonthlySummary(req.user!.id, typeof req.query.month === 'string' ? req.query.month : undefined);
-  res.json({ expenses, summary, access: computeAccessState(req.user!) });
-});
-
-app.post('/api/expenses', requireAuth, requireActiveAccess, async (req: AuthRequest, res: Response) => {
-  const parsed = createExpenseSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'INVALID_INPUT' });
-    return;
-  }
-  const expense = await addExpense({
-    userId: req.user!.id,
-    amount: parsed.data.amount,
-    category: parsed.data.category,
-    description: parsed.data.description,
-    rawSpeech: parsed.data.rawSpeech ?? null,
-    language: parsed.data.language ?? req.user!.settings.language,
-    date: parsed.data.date,
+app.post('/api/ai/parse-voice', requireFirebaseAuth, rateLimit(30), async (req: AuthRequest, res: Response) => {
+  const schema = z.object({
+    text: z.string().trim().min(1).max(800),
+    language: languageSchema,
+    autoDetectLanguage: z.boolean().optional(),
+    snapshot: snapshotSchema.optional(),
   });
-  res.status(201).json({
-    expense,
-    summary: getMonthlySummary(req.user!.id),
-  });
-});
-
-app.delete('/api/expenses/:id', requireAuth, requireActiveAccess, async (req: AuthRequest, res: Response) => {
-  const deleted = await deleteExpense(req.user!.id, String(req.params.id));
-  if (!deleted) {
-    res.status(404).json({ error: 'NOT_FOUND' });
-    return;
-  }
-  res.json({ ok: true, summary: getMonthlySummary(req.user!.id) });
-});
-
-// ================= AI VOICE & CHAT (GATED AFTER TRIAL) =================
-
-app.post('/api/ai/parse-voice', requireAuth, requireActiveAccess, async (req: AuthRequest, res: Response) => {
-  const parsed = voiceParseSchema.safeParse(req.body);
+  const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'INVALID_INPUT' });
     return;
   }
+
+  const user = req.firebaseUser!;
+  const account = await ensureBillingAccount({ uid: user.uid, email: user.email, name: user.name });
+  if (account.suspended) {
+    res.status(403).json({ error: 'ACCOUNT_SUSPENDED' });
+    return;
+  }
+
+  const effectivePlan = getEffectivePlanId(account);
+  const limit = PLAN_CATALOG[effectivePlan].maxVoicePerMonth;
+  if (limit !== null && account.voiceCount >= limit) {
+    res.status(402).json({ error: 'VOICE_LIMIT_REACHED', limit });
+    return;
+  }
+
   try {
-    const language = parsed.data.language ?? req.user!.settings.language;
-    const todayIso = new Date().toISOString().slice(0, 10);
-    const summary = getMonthlySummary(req.user!.id);
     const result = await parseMultilingualVoiceCommand({
       text: parsed.data.text,
-      language,
-      todayIso,
-      monthlySummary: summary,
-      monthlyBudget: req.user!.settings.monthlyBudget,
+      language: parsed.data.language,
+      autoDetectLanguage: parsed.data.autoDetectLanguage ?? true,
+      todayIso: new Date().toISOString().slice(0, 10),
+      snapshot: parsed.data.snapshot as FinancialSnapshot | undefined,
     });
-    res.json(result);
+    const voiceCount = await incrementVoiceUsage(user.uid);
+    res.json({ ...result, voiceCount, voiceLimit: limit });
   } catch (err) {
     console.error('AI parse error:', err);
     if (err instanceof Error && err.message === 'GEMINI_API_KEY_MISSING') {
@@ -374,27 +502,105 @@ app.post('/api/ai/parse-voice', requireAuth, requireActiveAccess, async (req: Au
   }
 });
 
-app.post('/api/ai/chat', requireAuth, requireActiveAccess, async (req: AuthRequest, res: Response) => {
-  const parsed = aiChatSchema.safeParse(req.body);
+app.post('/api/ai/transcribe-audio', requireFirebaseAuth, rateLimit(20), async (req: AuthRequest, res: Response) => {
+  const schema = z.object({
+    base64Data: z.string().min(100).max(7_000_000),
+    mimeType: z.string().min(5).max(100),
+    language: languageSchema,
+    autoDetectLanguage: z.boolean().optional(),
+    snapshot: snapshotSchema.optional(),
+  });
+  const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'INVALID_INPUT' });
+    res.status(400).json({ error: 'INVALID_AUDIO' });
     return;
   }
+
+  const cleanMime = parsed.data.mimeType.split(';')[0].trim().toLowerCase();
+  if (!cleanMime.startsWith('audio/')) {
+    res.status(400).json({ error: 'INVALID_AUDIO_TYPE' });
+    return;
+  }
+
+  const user = req.firebaseUser!;
+  const account = await ensureBillingAccount({ uid: user.uid, email: user.email, name: user.name });
+  if (account.suspended) {
+    res.status(403).json({ error: 'ACCOUNT_SUSPENDED' });
+    return;
+  }
+
+  const effectivePlan = getEffectivePlanId(account);
+  const limit = PLAN_CATALOG[effectivePlan].maxVoicePerMonth;
+  if (limit !== null && account.voiceCount >= limit) {
+    res.status(402).json({ error: 'VOICE_LIMIT_REACHED', limit });
+    return;
+  }
+
   try {
-    const language = parsed.data.language ?? req.user!.settings.language;
-    const todayIso = new Date().toISOString().slice(0, 10);
-    const summary = getMonthlySummary(req.user!.id);
-    const reply = await runExpenseChat({
-      message: parsed.data.message,
-      history: parsed.data.history,
-      language,
-      todayIso,
-      monthlySummary: summary,
-      monthlyBudget: req.user!.settings.monthlyBudget,
+    const transcript = await transcribeAudioClip({
+      base64Data: parsed.data.base64Data,
+      mimeType: parsed.data.mimeType,
+      preferredLanguage: parsed.data.autoDetectLanguage ? undefined : parsed.data.language,
     });
-    res.json({ reply });
+    if (!transcript) {
+      res.status(422).json({ error: 'NO_SPEECH_DETECTED' });
+      return;
+    }
+
+    const result = await parseMultilingualVoiceCommand({
+      text: transcript,
+      language: parsed.data.language,
+      autoDetectLanguage: parsed.data.autoDetectLanguage ?? true,
+      todayIso: new Date().toISOString().slice(0, 10),
+      snapshot: parsed.data.snapshot as FinancialSnapshot | undefined,
+    });
+    const voiceCount = await incrementVoiceUsage(user.uid);
+    res.json({ transcript, ...result, voiceCount, voiceLimit: limit });
   } catch (err) {
-    console.error('AI chat error:', err);
+    console.error('Audio transcription error:', err);
+    if (err instanceof Error && err.message === 'GEMINI_API_KEY_MISSING') {
+      res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
+      return;
+    }
+    res.status(502).json({ error: 'AI_TRANSCRIBE_ERROR' });
+  }
+});
+
+app.post('/api/ai/scan-bill', requireFirebaseAuth, rateLimit(15), async (req: AuthRequest, res: Response) => {
+  const schema = z.object({
+    base64Data: z.string().min(100).max(7_500_000),
+    mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']),
+    language: languageSchema,
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'INVALID_FILE' });
+    return;
+  }
+
+  const user = req.firebaseUser!;
+  const account = await ensureBillingAccount({ uid: user.uid, email: user.email, name: user.name });
+  if (account.suspended) {
+    res.status(403).json({ error: 'ACCOUNT_SUSPENDED' });
+    return;
+  }
+
+  const effectivePlan = getEffectivePlanId(account);
+  if (!PLAN_CATALOG[effectivePlan].aiBillScanner && !user.isAdmin) {
+    res.status(402).json({ error: 'PRO_REQUIRED', feature: 'aiBillScanner' });
+    return;
+  }
+
+  try {
+    const extracted = await scanBillReceipt({
+      base64Data: parsed.data.base64Data,
+      mimeType: parsed.data.mimeType,
+      language: parsed.data.language,
+      todayIso: new Date().toISOString().slice(0, 10),
+    });
+    res.json(extracted);
+  } catch (err) {
+    console.error('Bill scanner error:', err);
     if (err instanceof Error && err.message === 'GEMINI_API_KEY_MISSING') {
       res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
       return;
@@ -403,137 +609,111 @@ app.post('/api/ai/chat', requireAuth, requireActiveAccess, async (req: AuthReque
   }
 });
 
-// ================= SUBSCRIPTION & RAZORPAY =================
-
-app.get('/api/subscription/status', requireAuth, (req: AuthRequest, res: Response) => {
-  const config = getRazorpayConfigStatus();
-  const access = computeAccessState(req.user!);
-  const payments = listPayments(req.user!.id);
-  res.json({
-    configured: config.configured,
-    missingEnvVars: config.missingEnvVars,
-    planAmountInr: PLAN_AMOUNT_INR,
-    currency: 'INR',
-    access,
-    payments,
+app.post('/api/ai/chat', requireFirebaseAuth, rateLimit(25), async (req: AuthRequest, res: Response) => {
+  const schema = z.object({
+    message: z.string().trim().min(1).max(800),
+    language: languageSchema,
+    snapshot: snapshotSchema,
+    history: z
+      .array(
+        z.object({
+          role: z.enum(['user', 'assistant']),
+          text: z.string().max(1200),
+        })
+      )
+      .max(12)
+      .default([]),
   });
-});
-
-app.post('/api/subscription/create', requireAuth, async (req: AuthRequest, res: Response) => {
-  const parsed = createSubSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'TERMS_REQUIRED' });
-    return;
-  }
-
-  const config = getRazorpayConfigStatus();
-  if (!config.configured) {
-    res.status(503).json({
-      error: 'RAZORPAY_NOT_CONFIGURED',
-      missingEnvVars: config.missingEnvVars,
-    });
-    return;
-  }
-
-  try {
-    const subscription = await createRazorpaySubscription({
-      userId: req.user!.id,
-      email: req.user!.email,
-      name: req.user!.name,
-    });
-    await setPendingRazorpaySubscription(req.user!.id, subscription.id);
-    res.json({
-      subscriptionId: subscription.id,
-      keyId: process.env.RAZORPAY_KEY_ID,
-      amountInr: PLAN_AMOUNT_INR,
-      currency: 'INR',
-      userEmail: req.user!.email,
-      userName: req.user!.name,
-    });
-  } catch (err) {
-    console.error('Razorpay create subscription error:', err);
-    res.status(502).json({ error: 'RAZORPAY_CREATE_FAILED' });
-  }
-});
-
-app.post('/api/subscription/verify', requireAuth, async (req: AuthRequest, res: Response) => {
-  const parsed = verifySubSchema.safeParse(req.body);
+  const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'INVALID_INPUT' });
     return;
   }
 
-  const config = getRazorpayConfigStatus();
-  if (!config.configured) {
-    res.status(503).json({ error: 'RAZORPAY_NOT_CONFIGURED' });
+  const user = req.firebaseUser!;
+  const account = await ensureBillingAccount({ uid: user.uid, email: user.email, name: user.name });
+  if (account.suspended) {
+    res.status(403).json({ error: 'ACCOUNT_SUSPENDED' });
     return;
   }
 
-  // Ensure the subscription belongs to the authenticated user
-  if (req.user!.razorpaySubscriptionId !== parsed.data.razorpay_subscription_id) {
-    res.status(403).json({ error: 'SUBSCRIPTION_MISMATCH' });
-    return;
-  }
-
-  const validSig = verifyRazorpayPaymentSignature({
-    razorpayPaymentId: parsed.data.razorpay_payment_id,
-    razorpaySubscriptionId: parsed.data.razorpay_subscription_id,
-    razorpaySignature: parsed.data.razorpay_signature,
-  });
-
-  if (!validSig) {
-    res.status(400).json({ error: 'INVALID_PAYMENT_SIGNATURE' });
+  const effectivePlan = getEffectivePlanId(account);
+  if (!PLAN_CATALOG[effectivePlan].aiAdvisor && !user.isAdmin) {
+    res.status(402).json({ error: 'PRO_REQUIRED', feature: 'aiAdvisor' });
     return;
   }
 
   try {
-    const payment = await fetchRazorpayPayment(parsed.data.razorpay_payment_id);
-    if (payment.status !== 'captured' && payment.status !== 'authorized') {
-      res.status(400).json({ error: 'PAYMENT_NOT_CAPTURED' });
+    const reply = await runMoneyAdvisor({
+      message: parsed.data.message,
+      history: parsed.data.history,
+      language: parsed.data.language,
+      todayIso: new Date().toISOString().slice(0, 10),
+      snapshot: parsed.data.snapshot as FinancialSnapshot,
+    });
+    res.json({ reply });
+  } catch (err) {
+    console.error('AI advisor error:', err);
+    if (err instanceof Error && err.message === 'GEMINI_API_KEY_MISSING') {
+      res.status(503).json({ error: 'AI_NOT_CONFIGURED' });
       return;
     }
-
-    const updated = await activateVerifiedSubscription({
-      userId: req.user!.id,
-      razorpayPaymentId: payment.id,
-      razorpaySubscriptionId: parsed.data.razorpay_subscription_id,
-      method: payment.method || 'UPI / Razorpay',
-      amount: Math.round(payment.amount / 100),
-      currency: payment.currency || 'INR',
-    });
-
-    res.json({
-      verified: true,
-      user: toPublicUser(updated!),
-      payments: listPayments(req.user!.id),
-    });
-  } catch (err) {
-    console.error('Payment verification error:', err);
-    res.status(502).json({ error: 'PAYMENT_VERIFICATION_FAILED' });
+    res.status(502).json({ error: 'AI_ERROR' });
   }
 });
 
-app.post('/api/subscription/cancel', requireAuth, async (req: AuthRequest, res: Response) => {
-  const access = computeAccessState(req.user!);
-  if (access.state !== 'active') {
-    res.status(400).json({ error: 'NO_ACTIVE_SUBSCRIPTION' });
+// ================= ADMIN ROUTES (SERVER-VERIFIED ONLY) =================
+
+app.get('/api/admin/overview', requireFirebaseAuth, requireAdmin, (_req, res) => {
+  res.json(getAdminOverview());
+});
+
+app.get('/api/admin/users', requireFirebaseAuth, requireAdmin, (req, res) => {
+  const search = typeof req.query.q === 'string' ? req.query.q : undefined;
+  res.json({ users: listAllAccounts(search) });
+});
+
+app.patch('/api/admin/users/:uid', requireFirebaseAuth, requireAdmin, async (req, res) => {
+  const schema = z.object({
+    planId: planSchema.optional(),
+    status: z.enum(['active', 'cancelled', 'expired', 'halted']).optional(),
+    suspended: z.boolean().optional(),
+    durationDays: z.number().int().min(1).max(1095).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'INVALID_INPUT' });
     return;
   }
-
-  try {
-    if (req.user!.razorpaySubscriptionId) {
-      await cancelRazorpaySubscription(req.user!.razorpaySubscriptionId);
-    }
-    const updated = await markSubscriptionCancelled(req.user!.id);
-    res.json({
-      ok: true,
-      user: toPublicUser(updated!),
-      payments: listPayments(req.user!.id),
-    });
-  } catch (err) {
-    console.error('Cancel subscription error:', err);
-    res.status(502).json({ error: 'CANCEL_FAILED' });
+  const updated = await adminUpdateAccount(String(req.params.uid), parsed.data);
+  if (!updated) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
   }
+  res.json({ user: updated });
+});
+
+app.get('/api/admin/payments', requireFirebaseAuth, requireAdmin, (_req, res) => {
+  res.json({ payments: listAllPayments() });
+});
+
+app.get('/api/admin/tickets', requireFirebaseAuth, requireAdmin, (_req, res) => {
+  res.json({ tickets: listAllTickets() });
+});
+
+app.patch('/api/admin/tickets/:id', requireFirebaseAuth, requireAdmin, async (req, res) => {
+  const schema = z.object({ status: z.enum(['open', 'resolved']) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'INVALID_INPUT' });
+    return;
+  }
+  const updated = await updateTicketStatus(String(req.params.id), parsed.data.status);
+  if (!updated) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+  res.json({ ticket: updated });
 });
 
 // ================= VITE / STATIC FRONTEND =================

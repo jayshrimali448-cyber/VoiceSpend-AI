@@ -1,43 +1,38 @@
-import type { Language } from '../types';
+import { Globe } from 'lucide-react';
+import { LANGUAGES } from '../i18n';
+import type { Language, PlanId } from '../types';
 
-interface LanguageSelectorProps {
+export function LanguageSelector({
+  value,
+  onChange,
+  planId = 'pro_yearly',
+  compact = false,
+}: {
   value: Language;
   onChange: (lang: Language) => void;
-  disabled?: boolean;
-}
+  planId?: PlanId;
+  compact?: boolean;
+}) {
+  const allowAll = planId !== 'free';
 
-const OPTIONS: Array<{ code: Language; label: string }> = [
-  { code: 'en', label: 'English' },
-  { code: 'mr', label: 'मराठी' },
-  { code: 'hi', label: 'हिंदी' },
-];
-
-export function LanguageSelector({ value, onChange, disabled = false }: LanguageSelectorProps) {
   return (
-    <div
-      role="group"
-      aria-label="Language selector"
-      className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-navy-850 border border-slate-800 shrink-0"
-    >
-      {OPTIONS.map((opt) => {
-        const active = opt.code === value;
-        return (
-          <button
-            key={opt.code}
-            type="button"
-            disabled={disabled}
-            onClick={() => onChange(opt.code)}
-            aria-pressed={active}
-            className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-              active
-                ? 'bg-royal-600 text-white'
-                : 'text-slate-300 hover:text-white hover:bg-navy-800'
-            } ${disabled ? 'opacity-60 cursor-not-allowed' : ''}`}
-          >
-            {opt.label}
-          </button>
-        );
-      })}
-    </div>
+    <label className="inline-flex items-center gap-1.5 text-sm text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0">
+      <Globe className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+      <span className="sr-only">Language</span>
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value as Language)}
+        className={`rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:border-blue-600 cursor-pointer ${
+          compact ? 'px-2 py-1 text-xs' : 'px-2.5 py-1.5 text-sm'
+        }`}
+      >
+        {LANGUAGES.map((lang) => (
+          <option key={lang.code} value={lang.code} disabled={!allowAll && !lang.basic}>
+            {lang.nativeLabel}
+            {!allowAll && !lang.basic ? ' (Pro)' : ''}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }

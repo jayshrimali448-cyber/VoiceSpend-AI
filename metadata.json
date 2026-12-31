@@ -1,6 +1,6 @@
 {
   "name": "VoiceSpend AI",
-  "description": "Multilingual voice-powered expense tracker with AI assistant in English, Marathi, and Hindi.",
+  "description": "AI-powered personal expense and friends bill splitting platform in 10 Indian languages with voice entry, bill scanning, budgets, and reports.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

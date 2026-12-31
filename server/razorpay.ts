@@ -1,20 +1,54 @@
 import crypto from 'crypto';
+import type { PlanId } from './types.ts';
+import { PLAN_CATALOG } from './types.ts';
 
 const RAZORPAY_API_BASE = 'https://api.razorpay.com/v1';
 
+export type PaidPlanId = Exclude<PlanId, 'free'>;
+
+function getPlanEnvId(planId: PaidPlanId): string | undefined {
+  if (planId === 'pro_monthly') {
+    return process.env.RAZORPAY_PLAN_ID_MONTHLY || process.env.RAZORPAY_PLAN_ID;
+  }
+  if (planId === 'pro_quarterly') {
+    return process.env.RAZORPAY_PLAN_ID_QUARTERLY;
+  }
+  if (planId === 'pro_yearly') {
+    return process.env.RAZORPAY_PLAN_ID_YEARLY;
+  }
+  return undefined;
+}
+
 export interface RazorpayConfigStatus {
   configured: boolean;
+  keyConfigured: boolean;
+  testMode: boolean;
   missingEnvVars: string[];
+  configuredPlans: Record<PaidPlanId, boolean>;
 }
 
 export function getRazorpayConfigStatus(): RazorpayConfigStatus {
   const missing: string[] = [];
   if (!process.env.RAZORPAY_KEY_ID) missing.push('RAZORPAY_KEY_ID');
   if (!process.env.RAZORPAY_KEY_SECRET) missing.push('RAZORPAY_KEY_SECRET');
-  if (!process.env.RAZORPAY_PLAN_ID) missing.push('RAZORPAY_PLAN_ID');
+
+  const configuredPlans: Record<PaidPlanId, boolean> = {
+    pro_monthly: Boolean(getPlanEnvId('pro_monthly')),
+    pro_quarterly: Boolean(getPlanEnvId('pro_quarterly')),
+    pro_yearly: Boolean(getPlanEnvId('pro_yearly')),
+  };
+
+  if (!configuredPlans.pro_monthly) missing.push('RAZORPAY_PLAN_ID_MONTHLY');
+  if (!configuredPlans.pro_quarterly) missing.push('RAZORPAY_PLAN_ID_QUARTERLY');
+  if (!configuredPlans.pro_yearly) missing.push('RAZORPAY_PLAN_ID_YEARLY');
+
+  const keyId = process.env.RAZORPAY_KEY_ID || '';
   return {
-    configured: missing.length === 0,
+    configured: Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET && Object.values(configuredPlans).some(Boolean)),
+    keyConfigured: Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET),
+    testMode: keyId.startsWith('rzp_test_'),
     missingEnvVars: missing,
+    configuredPlans,
   };
 }
 
@@ -28,14 +62,14 @@ export async function createRazorpaySubscription(params: {
   userId: string;
   email: string;
   name: string;
+  planId: PaidPlanId;
 }): Promise<{ id: string; status: string; short_url?: string }> {
-  const status = getRazorpayConfigStatus();
-  if (!status.configured) {
-    const err = new Error('RAZORPAY_NOT_CONFIGURED');
-    (err as Error & { missingEnvVars?: string[] }).missingEnvVars = status.missingEnvVars;
-    throw err;
+  const razorpayPlanId = getPlanEnvId(params.planId);
+  if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET || !razorpayPlanId) {
+    throw new Error('RAZORPAY_NOT_CONFIGURED');
   }
 
+  const plan = PLAN_CATALOG[params.planId];
   const response = await fetch(`${RAZORPAY_API_BASE}/subscriptions`, {
     method: 'POST',
     headers: {
@@ -43,13 +77,14 @@ export async function createRazorpaySubscription(params: {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      plan_id: process.env.RAZORPAY_PLAN_ID,
+      plan_id: razorpayPlanId,
       customer_notify: 1,
-      total_count: 120,
+      total_count: params.planId === 'pro_yearly' ? 10 : params.planId === 'pro_quarterly' ? 40 : 120,
       notes: {
         userId: params.userId,
         email: params.email,
-        product: 'VoiceSpend AI Premium',
+        planId: params.planId,
+        product: `VoiceSpend AI ${plan.name}`,
       },
     }),
   });
@@ -87,6 +122,7 @@ export async function fetchRazorpayPayment(paymentId: string): Promise<{
   amount: number;
   currency: string;
   method?: string;
+  error_description?: string;
 }> {
   const response = await fetch(`${RAZORPAY_API_BASE}/payments/${encodeURIComponent(paymentId)}`, {
     method: 'GET',
@@ -101,13 +137,12 @@ export async function fetchRazorpayPayment(paymentId: string): Promise<{
     amount: number;
     currency: string;
     method?: string;
+    error_description?: string;
   };
 }
 
 export async function cancelRazorpaySubscription(subscriptionId: string): Promise<void> {
-  const status = getRazorpayConfigStatus();
-  if (!status.configured) return;
-
+  if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) return;
   const response = await fetch(
     `${RAZORPAY_API_BASE}/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`,
     {
@@ -119,7 +154,6 @@ export async function cancelRazorpaySubscription(subscriptionId: string): Promis
       body: JSON.stringify({ cancel_at_cycle_end: 1 }),
     }
   );
-
   if (!response.ok) {
     const errBody = await response.text().catch(() => '');
     throw new Error(`RAZORPAY_CANCEL_FAILED: ${response.status} ${errBody.slice(0, 200)}`);

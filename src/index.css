@@ -1,39 +1,22 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Tamil", "Noto Sans Telugu", "Noto Sans Kannada", "Noto Sans Bengali", "Noto Sans Malayalam", "Noto Sans Gurmukhi", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-  --color-navy-950: #060b19;
-  --color-navy-900: #0b1224;
-  --color-navy-850: #0f1830;
-  --color-navy-800: #14203d;
-  --color-navy-700: #1f2e52;
-  --color-royal-600: #2563eb;
-  --color-royal-500: #3b82f6;
-  --color-royal-700: #1d4ed8;
 }
 
 @layer base {
   html,
   body {
-    background-color: #060b19;
-    color: #e8eefc;
-    font-family: "Plus Jakarta Sans", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif;
+    font-family: var(--font-sans);
     line-height: 1.55;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  button,
-  a,
-  input,
-  select,
-  textarea {
-    outline-color: #3b82f6;
-  }
-
   *:focus-visible {
-    outline: 2px solid #3b82f6;
+    outline: 2px solid #2563eb;
     outline-offset: 2px;
   }
 }
@@ -55,7 +38,7 @@
 @keyframes mic-ripple {
   0% {
     transform: scale(1);
-    opacity: 0.6;
+    opacity: 0.55;
   }
   100% {
     transform: scale(1.42);
@@ -71,12 +54,20 @@
   width: 6px;
   height: 6px;
 }
-
 .scrollbar-thin::-webkit-scrollbar-track {
   background: transparent;
 }
-
 .scrollbar-thin::-webkit-scrollbar-thumb {
-  background-color: #1f2e52;
+  background-color: rgba(100, 116, 139, 0.35);
   border-radius: 9999px;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
 }

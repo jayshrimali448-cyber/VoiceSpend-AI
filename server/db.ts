@@ -2,452 +2,414 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type {
-  AccessState,
-  ExpenseCategory,
-  ExpenseRecord,
-  Language,
-  PaymentRecord,
-  PublicUser,
-  StoreData,
-  UserRecord,
+  BillingAccountRecord,
+  BillingStatus,
+  BillingStoreData,
+  PaymentLogRecord,
+  PlanId,
+  SupportTicketRecord,
 } from './types.ts';
-
-export const TRIAL_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
-export const MONTHLY_PERIOD_MS = 30 * 24 * 60 * 60 * 1000;
-export const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
-export const PLAN_AMOUNT_INR = 49;
+import { PLAN_CATALOG } from './types.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.join(DATA_DIR, 'voicespend-store.json');
+const STORE_PATH = path.join(DATA_DIR, 'voicespend-billing.json');
 
-const EMPTY_STORE: StoreData = {
-  users: [],
-  expenses: [],
+const EMPTY_STORE: BillingStoreData = {
+  accounts: {},
   payments: [],
-  sessions: [],
+  tickets: [],
 };
 
-let storeCache: StoreData | null = null;
-let writeQueue: Promise<void> = Promise.resolve();
+let cache: BillingStoreData | null = null;
+let writeChain: Promise<void> = Promise.resolve();
 
-function loadStore(): StoreData {
-  if (storeCache) return storeCache;
+function loadStore(): BillingStoreData {
+  if (cache) return cache;
   try {
     if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    if (fs.existsSync(STORE_PATH)) {
-      const raw = fs.readFileSync(STORE_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<StoreData>;
-      storeCache = {
-        users: Array.isArray(parsed.users) ? parsed.users : [],
-        expenses: Array.isArray(parsed.expenses) ? parsed.expenses : [],
-        payments: Array.isArray(parsed.payments) ? parsed.payments : [],
-        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-      };
-      return storeCache;
+    if (!fs.existsSync(STORE_PATH)) {
+      cache = structuredClone(EMPTY_STORE);
+      return cache;
     }
+    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<BillingStoreData>;
+    cache = {
+      accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
+      payments: Array.isArray(parsed.payments) ? parsed.payments : [],
+      tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
+    };
+    return cache;
   } catch (err) {
-    console.error('Failed to read store file, initializing fresh store:', err);
+    console.error('Billing store load error:', err);
+    cache = structuredClone(EMPTY_STORE);
+    return cache;
   }
-  storeCache = {
-    users: [],
-    expenses: [],
-    payments: [],
-    sessions: [],
-  };
-  return storeCache;
 }
 
-function persistStore(data: StoreData): Promise<void> {
-  storeCache = data;
-  writeQueue = writeQueue.then(async () => {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-      }
-      const tempPath = `${STORE_PATH}.${crypto.randomUUID()}.tmp`;
-      const serialized = JSON.stringify(data, null, 2);
-      fs.writeFileSync(tempPath, serialized, { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tempPath, STORE_PATH);
-    } catch (err) {
-      console.error('Failed to persist store:', err);
+function persistStore(): Promise<void> {
+  const snapshot = JSON.stringify(loadStore(), null, 2);
+  writeChain = writeChain.then(async () => {
+    if (!fs.existsSync(DATA_DIR)) {
+      await fs.promises.mkdir(DATA_DIR, { recursive: true });
     }
+    const tmp = `${STORE_PATH}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    await fs.promises.writeFile(tmp, snapshot, 'utf8');
+    await fs.promises.rename(tmp, STORE_PATH);
   });
-  return writeQueue;
+  return writeChain;
 }
 
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+export function currentMonthKey(): string {
+  return new Date().toISOString().slice(0, 7);
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  if (!salt || !keyHex) return false;
-  try {
-    const derived = crypto.scryptSync(password, salt, 64);
-    const keyBuf = Buffer.from(keyHex, 'hex');
-    if (derived.length !== keyBuf.length) return false;
-    return crypto.timingSafeEqual(derived, keyBuf);
-  } catch {
-    return false;
+export function getEffectivePlanId(account: BillingAccountRecord): PlanId {
+  if (account.planId === 'free') return 'free';
+  if (account.suspended || account.status === 'halted' || account.status === 'expired') return 'free';
+  if (!account.expiresAt) return account.planId;
+  const expMs = new Date(account.expiresAt).getTime();
+  if (Number.isNaN(expMs) || expMs <= Date.now()) {
+    return 'free';
   }
+  return account.planId;
 }
 
-export function hashToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
-}
-
-/**
- * Compute trial & subscription access strictly using SERVER time.
- * Clients cannot tamper with trialStartDate, trialEndDate, or subscriptionStatus.
- */
-export function computeAccessState(user: UserRecord, nowMs: number = Date.now()): AccessState {
-  const serverTime = new Date(nowMs).toISOString();
-  const trialEndMs = Date.parse(user.trialEndDate);
-  const subEndMs = user.subscriptionEndDate ? Date.parse(user.subscriptionEndDate) : 0;
-
-  if (user.subscriptionStatus === 'active' && subEndMs > nowMs) {
-    const daysRemaining = Math.max(0, Math.ceil((subEndMs - nowMs) / (24 * 60 * 60 * 1000)));
-    return {
-      state: 'active',
-      inTrial: false,
-      hasAccess: true,
-      trialStartDate: user.trialStartDate,
-      trialEndDate: user.trialEndDate,
-      subscriptionStatus: 'active',
-      subscriptionStartDate: user.subscriptionStartDate,
-      subscriptionEndDate: user.subscriptionEndDate,
-      paymentReference: user.paymentReference,
-      cancelAtPeriodEnd: false,
-      serverTime,
-      daysRemaining,
-    };
-  }
-
-  if (user.subscriptionStatus === 'cancelled' && subEndMs > nowMs) {
-    const daysRemaining = Math.max(0, Math.ceil((subEndMs - nowMs) / (24 * 60 * 60 * 1000)));
-    return {
-      state: 'cancelled_active',
-      inTrial: false,
-      hasAccess: true,
-      trialStartDate: user.trialStartDate,
-      trialEndDate: user.trialEndDate,
-      subscriptionStatus: 'cancelled',
-      subscriptionStartDate: user.subscriptionStartDate,
-      subscriptionEndDate: user.subscriptionEndDate,
-      paymentReference: user.paymentReference,
-      cancelAtPeriodEnd: true,
-      serverTime,
-      daysRemaining,
-    };
-  }
-
-  if (Number.isFinite(trialEndMs) && nowMs < trialEndMs && !user.paymentReference) {
-    const daysRemaining = Math.max(0, Math.ceil((trialEndMs - nowMs) / (24 * 60 * 60 * 1000)));
-    return {
-      state: 'trial',
-      inTrial: true,
-      hasAccess: true,
-      trialStartDate: user.trialStartDate,
-      trialEndDate: user.trialEndDate,
-      subscriptionStatus: 'trial',
-      subscriptionStartDate: null,
-      subscriptionEndDate: null,
-      paymentReference: null,
-      cancelAtPeriodEnd: false,
-      serverTime,
-      daysRemaining,
-    };
-  }
-
-  return {
-    state: 'expired',
-    inTrial: false,
-    hasAccess: false,
-    trialStartDate: user.trialStartDate,
-    trialEndDate: user.trialEndDate,
-    subscriptionStatus: user.subscriptionStatus === 'cancelled' ? 'cancelled' : 'expired',
-    subscriptionStartDate: user.subscriptionStartDate,
-    subscriptionEndDate: user.subscriptionEndDate,
-    paymentReference: user.paymentReference,
-    cancelAtPeriodEnd: user.cancelAtPeriodEnd,
-    serverTime,
-    daysRemaining: 0,
-  };
-}
-
-export function toPublicUser(user: UserRecord): PublicUser {
-  return {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    createdAt: user.createdAt,
-    settings: {
-      language: user.settings.language,
-      monthlyBudget: user.settings.monthlyBudget,
-    },
-    access: computeAccessState(user),
-  };
-}
-
-export function findUserByEmail(email: string): UserRecord | undefined {
-  const normalized = email.trim().toLowerCase();
-  return loadStore().users.find((u) => u.email === normalized);
-}
-
-export function findUserById(id: string): UserRecord | undefined {
-  return loadStore().users.find((u) => u.id === id);
-}
-
-export function findUserByRazorpaySubId(subId: string): UserRecord | undefined {
-  return loadStore().users.find((u) => u.razorpaySubscriptionId === subId);
-}
-
-export async function createUser(params: {
-  name: string;
+export async function ensureBillingAccount(user: {
+  uid: string;
   email: string;
-  password: string;
-  language: Language;
-}): Promise<UserRecord> {
+  name: string;
+}): Promise<BillingAccountRecord> {
   const store = loadStore();
-  const normalizedEmail = params.email.trim().toLowerCase();
-  if (store.users.some((u) => u.email === normalizedEmail)) {
-    throw new Error('EMAIL_EXISTS');
+  const now = new Date().toISOString();
+  const monthKey = currentMonthKey();
+  const existing = store.accounts[user.uid];
+
+  if (!existing) {
+    const created: BillingAccountRecord = {
+      uid: user.uid,
+      email: user.email,
+      name: user.name,
+      planId: 'free',
+      status: 'active',
+      startedAt: null,
+      expiresAt: null,
+      razorpaySubscriptionId: null,
+      pendingPlanId: null,
+      voiceMonthKey: monthKey,
+      voiceCount: 0,
+      suspended: false,
+      createdAt: now,
+      lastSeenAt: now,
+    };
+    store.accounts[user.uid] = created;
+    await persistStore();
+    return created;
   }
-  const nowMs = Date.now();
-  const trialStartDate = new Date(nowMs).toISOString();
-  const trialEndDate = new Date(nowMs + TRIAL_DURATION_MS).toISOString();
 
-  const user: UserRecord = {
-    id: crypto.randomUUID(),
-    name: params.name.trim(),
-    email: normalizedEmail,
-    passwordHash: hashPassword(params.password),
-    createdAt: trialStartDate,
-    trialStartDate,
-    trialEndDate,
-    subscriptionStatus: 'trial',
-    subscriptionStartDate: null,
-    subscriptionEndDate: null,
-    paymentReference: null,
-    razorpaySubscriptionId: null,
-    cancelAtPeriodEnd: false,
-    settings: {
-      language: params.language,
-      monthlyBudget: 15000,
-    },
-  };
-  store.users.push(user);
-  await persistStore(store);
-  return user;
-}
-
-export async function createSession(userId: string): Promise<string> {
-  const store = loadStore();
-  const nowMs = Date.now();
-  // Prune expired sessions
-  store.sessions = store.sessions.filter((s) => Date.parse(s.expiresAt) > nowMs);
-  const rawToken = crypto.randomBytes(32).toString('base64url');
-  store.sessions.push({
-    tokenHash: hashToken(rawToken),
-    userId,
-    createdAt: new Date(nowMs).toISOString(),
-    expiresAt: new Date(nowMs + SESSION_DURATION_MS).toISOString(),
-  });
-  await persistStore(store);
-  return rawToken;
-}
-
-export function getUserBySessionToken(rawToken: string): UserRecord | undefined {
-  const store = loadStore();
-  const hash = hashToken(rawToken);
-  const nowMs = Date.now();
-  const session = store.sessions.find((s) => s.tokenHash === hash);
-  if (!session) return undefined;
-  if (Date.parse(session.expiresAt) <= nowMs) return undefined;
-  return store.users.find((u) => u.id === session.userId);
-}
-
-export async function deleteSession(rawToken: string): Promise<void> {
-  const store = loadStore();
-  const hash = hashToken(rawToken);
-  store.sessions = store.sessions.filter((s) => s.tokenHash !== hash);
-  await persistStore(store);
-}
-
-export async function updateUserSettings(
-  userId: string,
-  updates: Partial<{ language: Language; monthlyBudget: number; name: string }>
-): Promise<UserRecord | undefined> {
-  const store = loadStore();
-  const user = store.users.find((u) => u.id === userId);
-  if (!user) return undefined;
-  // Strictly allow only safe preference fields — never trial/subscription fields!
-  if (updates.language) user.settings.language = updates.language;
-  if (typeof updates.monthlyBudget === 'number' && Number.isFinite(updates.monthlyBudget) && updates.monthlyBudget >= 0) {
-    user.settings.monthlyBudget = Math.round(updates.monthlyBudget);
+  let dirty = false;
+  if (existing.voiceMonthKey !== monthKey) {
+    existing.voiceMonthKey = monthKey;
+    existing.voiceCount = 0;
+    dirty = true;
   }
-  if (typeof updates.name === 'string' && updates.name.trim().length > 0) {
-    user.name = updates.name.trim().slice(0, 80);
+  if (user.email && existing.email !== user.email) {
+    existing.email = user.email;
+    dirty = true;
   }
-  await persistStore(store);
-  return user;
+  if (user.name && existing.name !== user.name) {
+    existing.name = user.name;
+    dirty = true;
+  }
+  if (existing.planId !== 'free' && existing.expiresAt && new Date(existing.expiresAt).getTime() <= Date.now() && existing.status !== 'expired') {
+    existing.status = 'expired';
+    dirty = true;
+  }
+  existing.lastSeenAt = now;
+  dirty = true;
+  if (dirty) await persistStore();
+  return existing;
 }
 
-export async function setPendingRazorpaySubscription(userId: string, subscriptionId: string): Promise<void> {
+export function findAccountByRazorpaySubId(subId: string): BillingAccountRecord | undefined {
   const store = loadStore();
-  const user = store.users.find((u) => u.id === userId);
-  if (!user) return;
-  user.razorpaySubscriptionId = subscriptionId;
-  await persistStore(store);
+  return Object.values(store.accounts).find((a) => a.razorpaySubscriptionId === subId);
 }
 
-export async function activateVerifiedSubscription(params: {
-  userId: string;
+export async function setPendingSubscription(uid: string, subId: string, planId: PlanId): Promise<void> {
+  const store = loadStore();
+  const acc = store.accounts[uid];
+  if (!acc) return;
+  acc.razorpaySubscriptionId = subId;
+  acc.pendingPlanId = planId;
+  await persistStore();
+}
+
+export async function incrementVoiceUsage(uid: string): Promise<number> {
+  const store = loadStore();
+  const acc = store.accounts[uid];
+  if (!acc) return 0;
+  const monthKey = currentMonthKey();
+  if (acc.voiceMonthKey !== monthKey) {
+    acc.voiceMonthKey = monthKey;
+    acc.voiceCount = 0;
+  }
+  acc.voiceCount += 1;
+  await persistStore();
+  return acc.voiceCount;
+}
+
+function generateInvoiceNumber(): string {
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `VS-${datePart}-${rand}`;
+}
+
+export async function activatePaidSubscription(params: {
+  uid: string;
+  planId: PlanId;
   razorpayPaymentId: string;
-  razorpaySubscriptionId: string;
+  razorpaySubscriptionId: string | null;
   method: string;
-  periodEndMs?: number;
-  amount?: number;
-  currency?: string;
-}): Promise<UserRecord | undefined> {
-  const store = loadStore();
-  const user = store.users.find((u) => u.id === params.userId);
-  if (!user) return undefined;
-
-  const alreadyRecorded = store.payments.some((p) => p.razorpayPaymentId === params.razorpayPaymentId);
-  const nowMs = Date.now();
-  const startIso = new Date(nowMs).toISOString();
-  const computedEndMs =
-    params.periodEndMs && params.periodEndMs > nowMs
-      ? params.periodEndMs
-      : Math.max(nowMs, user.subscriptionEndDate ? Date.parse(user.subscriptionEndDate) : 0) + MONTHLY_PERIOD_MS;
-
-  user.subscriptionStatus = 'active';
-  if (!user.subscriptionStartDate) {
-    user.subscriptionStartDate = startIso;
-  }
-  user.subscriptionEndDate = new Date(computedEndMs).toISOString();
-  user.paymentReference = params.razorpayPaymentId;
-  user.razorpaySubscriptionId = params.razorpaySubscriptionId;
-  user.cancelAtPeriodEnd = false;
-
-  if (!alreadyRecorded) {
-    store.payments.unshift({
-      id: crypto.randomUUID(),
-      userId: user.id,
-      amount: params.amount ?? PLAN_AMOUNT_INR,
-      currency: params.currency ?? 'INR',
-      status: 'captured',
-      razorpayPaymentId: params.razorpayPaymentId,
-      razorpaySubscriptionId: params.razorpaySubscriptionId,
-      method: params.method || 'UPI / Razorpay',
-      description: 'VoiceSpend AI Premium — Monthly Subscription',
-      createdAt: startIso,
-    });
-  }
-
-  await persistStore(store);
-  return user;
-}
-
-export async function markSubscriptionCancelled(userId: string): Promise<UserRecord | undefined> {
-  const store = loadStore();
-  const user = store.users.find((u) => u.id === userId);
-  if (!user) return undefined;
-  user.subscriptionStatus = 'cancelled';
-  user.cancelAtPeriodEnd = true;
-  await persistStore(store);
-  return user;
-}
-
-export async function markSubscriptionHalted(userId: string): Promise<UserRecord | undefined> {
-  const store = loadStore();
-  const user = store.users.find((u) => u.id === userId);
-  if (!user) return undefined;
-  user.subscriptionStatus = 'past_due';
-  await persistStore(store);
-  return user;
-}
-
-export function listExpenses(userId: string): ExpenseRecord[] {
-  return loadStore()
-    .expenses.filter((e) => e.userId === userId)
-    .sort((a, b) => {
-      const dateCmp = b.date.localeCompare(a.date);
-      if (dateCmp !== 0) return dateCmp;
-      return b.createdAt.localeCompare(a.createdAt);
-    });
-}
-
-export async function addExpense(params: {
-  userId: string;
   amount: number;
-  category: ExpenseCategory;
-  description: string;
-  rawSpeech: string | null;
-  language: Language;
-  date: string;
-}): Promise<ExpenseRecord> {
+  currency: string;
+  periodEndMs?: number;
+}): Promise<{ account: BillingAccountRecord; payment: PaymentLogRecord }> {
   const store = loadStore();
-  const record: ExpenseRecord = {
+  const acc = store.accounts[params.uid];
+  if (!acc) throw new Error('ACCOUNT_NOT_FOUND');
+
+  const alreadyRecorded = store.payments.find(
+    (p) => p.razorpayPaymentId === params.razorpayPaymentId && p.status === 'captured'
+  );
+  if (alreadyRecorded) {
+    return { account: acc, payment: alreadyRecorded };
+  }
+
+  const now = Date.now();
+  const plan = PLAN_CATALOG[params.planId];
+  const durationMs = Math.max(plan.durationDays, 30) * 24 * 60 * 60 * 1000;
+  const expiresAt = new Date(params.periodEndMs && params.periodEndMs > now ? params.periodEndMs : now + durationMs).toISOString();
+
+  acc.planId = params.planId;
+  acc.status = 'active';
+  acc.startedAt = new Date(now).toISOString();
+  acc.expiresAt = expiresAt;
+  acc.pendingPlanId = null;
+  if (params.razorpaySubscriptionId) {
+    acc.razorpaySubscriptionId = params.razorpaySubscriptionId;
+  }
+
+  const payment: PaymentLogRecord = {
     id: crypto.randomUUID(),
-    userId: params.userId,
-    amount: Math.round(params.amount * 100) / 100,
-    category: params.category,
-    description: params.description.trim().slice(0, 200),
-    rawSpeech: params.rawSpeech ? params.rawSpeech.trim().slice(0, 500) : null,
-    language: params.language,
-    date: params.date,
+    uid: acc.uid,
+    email: acc.email,
+    userName: acc.name,
+    planId: params.planId,
+    amount: params.amount,
+    currency: params.currency,
+    status: 'captured',
+    method: params.method,
+    razorpayPaymentId: params.razorpayPaymentId,
+    razorpaySubscriptionId: params.razorpaySubscriptionId,
+    invoiceNumber: generateInvoiceNumber(),
+    errorReason: null,
+    createdAt: new Date(now).toISOString(),
+  };
+  store.payments.unshift(payment);
+  await persistStore();
+  return { account: acc, payment };
+}
+
+export async function recordFailedPayment(params: {
+  uid: string;
+  planId: PlanId;
+  razorpayPaymentId: string;
+  razorpaySubscriptionId: string | null;
+  errorReason: string;
+}): Promise<PaymentLogRecord | null> {
+  const store = loadStore();
+  const acc = store.accounts[params.uid];
+  if (!acc) return null;
+  const plan = PLAN_CATALOG[params.planId];
+  const payment: PaymentLogRecord = {
+    id: crypto.randomUUID(),
+    uid: acc.uid,
+    email: acc.email,
+    userName: acc.name,
+    planId: params.planId,
+    amount: plan.priceInr,
+    currency: 'INR',
+    status: 'failed',
+    method: 'Razorpay',
+    razorpayPaymentId: params.razorpayPaymentId,
+    razorpaySubscriptionId: params.razorpaySubscriptionId,
+    invoiceNumber: '',
+    errorReason: params.errorReason.slice(0, 200),
     createdAt: new Date().toISOString(),
   };
-  store.expenses.push(record);
-  await persistStore(store);
-  return record;
+  store.payments.unshift(payment);
+  await persistStore();
+  return payment;
 }
 
-export async function deleteExpense(userId: string, expenseId: string): Promise<boolean> {
+export async function markAccountCancelled(uid: string): Promise<BillingAccountRecord | null> {
   const store = loadStore();
-  const before = store.expenses.length;
-  store.expenses = store.expenses.filter((e) => !(e.id === expenseId && e.userId === userId));
-  if (store.expenses.length === before) return false;
-  await persistStore(store);
-  return true;
+  const acc = store.accounts[uid];
+  if (!acc) return null;
+  acc.status = 'cancelled';
+  await persistStore();
+  return acc;
 }
 
-export function listPayments(userId: string): PaymentRecord[] {
-  return loadStore()
-    .payments.filter((p) => p.userId === userId)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+export async function markAccountHalted(uid: string): Promise<BillingAccountRecord | null> {
+  const store = loadStore();
+  const acc = store.accounts[uid];
+  if (!acc) return null;
+  acc.status = 'halted';
+  await persistStore();
+  return acc;
 }
 
-export function getMonthlySummary(userId: string, yearMonth?: string) {
+export async function downgradeAccountToFree(uid: string): Promise<BillingAccountRecord | null> {
+  const store = loadStore();
+  const acc = store.accounts[uid];
+  if (!acc) return null;
+  acc.planId = 'free';
+  acc.status = 'active';
+  acc.expiresAt = null;
+  acc.razorpaySubscriptionId = null;
+  acc.pendingPlanId = null;
+  await persistStore();
+  return acc;
+}
+
+export function listUserPayments(uid: string): PaymentLogRecord[] {
+  return loadStore().payments.filter((p) => p.uid === uid);
+}
+
+export async function createSupportTicket(params: {
+  uid: string | null;
+  name: string;
+  email: string;
+  subject: string;
+  message: string;
+}): Promise<SupportTicketRecord> {
+  const store = loadStore();
+  const ticket: SupportTicketRecord = {
+    id: crypto.randomUUID(),
+    uid: params.uid,
+    name: params.name,
+    email: params.email,
+    subject: params.subject,
+    message: params.message,
+    status: 'open',
+    createdAt: new Date().toISOString(),
+  };
+  store.tickets.unshift(ticket);
+  await persistStore();
+  return ticket;
+}
+
+export function getAdminOverview() {
+  const store = loadStore();
+  const accounts = Object.values(store.accounts);
   const now = new Date();
-  const targetMonth =
-    yearMonth && /^\d{4}-\d{2}$/.test(yearMonth)
-      ? yearMonth
-      : `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const monthPrefix = now.toISOString().slice(0, 7);
+  const yearPrefix = now.toISOString().slice(0, 4);
 
-  const monthExpenses = listExpenses(userId).filter((e) => e.date.startsWith(targetMonth));
-  const total = monthExpenses.reduce((sum, e) => sum + e.amount, 0);
-  const byCategory: Record<string, number> = {};
-  for (const exp of monthExpenses) {
-    byCategory[exp.category] = (byCategory[exp.category] ?? 0) + exp.amount;
+  const activeSubscribers = accounts.filter((a) => getEffectivePlanId(a) !== 'free').length;
+  const freeUsers = accounts.length - activeSubscribers;
+  const captured = store.payments.filter((p) => p.status === 'captured');
+  const failed = store.payments.filter((p) => p.status === 'failed');
+
+  const monthlyRevenue = captured
+    .filter((p) => p.createdAt.startsWith(monthPrefix))
+    .reduce((sum, p) => sum + p.amount, 0);
+  const yearlyRevenue = captured
+    .filter((p) => p.createdAt.startsWith(yearPrefix))
+    .reduce((sum, p) => sum + p.amount, 0);
+  const totalRevenue = captured.reduce((sum, p) => sum + p.amount, 0);
+
+  const planBreakdown: Record<PlanId, number> = {
+    free: 0,
+    pro_monthly: 0,
+    pro_quarterly: 0,
+    pro_yearly: 0,
+  };
+  for (const acc of accounts) {
+    planBreakdown[getEffectivePlanId(acc)] += 1;
   }
 
   return {
-    month: targetMonth,
-    total: Math.round(total * 100) / 100,
-    count: monthExpenses.length,
-    byCategory,
-    recent: monthExpenses.slice(0, 12),
+    totalUsers: accounts.length,
+    activeSubscribers,
+    freeUsers,
+    monthlyRevenue,
+    yearlyRevenue,
+    totalRevenue,
+    totalPayments: store.payments.length,
+    failedPayments: failed.length,
+    openTickets: store.tickets.filter((t) => t.status === 'open').length,
+    planBreakdown,
   };
 }
 
-// Keep unused reference silence guard off
-void EMPTY_STORE;
+export function listAllAccounts(search?: string): Array<BillingAccountRecord & { effectivePlan: PlanId }> {
+  const q = (search || '').trim().toLowerCase();
+  return Object.values(loadStore().accounts)
+    .filter((a) => !q || a.email.toLowerCase().includes(q) || a.name.toLowerCase().includes(q))
+    .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))
+    .map((a) => ({ ...a, effectivePlan: getEffectivePlanId(a) }));
+}
+
+export async function adminUpdateAccount(
+  uid: string,
+  patch: { planId?: PlanId; status?: BillingStatus; suspended?: boolean; durationDays?: number }
+): Promise<BillingAccountRecord | null> {
+  const store = loadStore();
+  const acc = store.accounts[uid];
+  if (!acc) return null;
+  if (patch.planId) {
+    acc.planId = patch.planId;
+    if (patch.planId === 'free') {
+      acc.expiresAt = null;
+      acc.status = 'active';
+    } else {
+      const days = patch.durationDays || PLAN_CATALOG[patch.planId].durationDays || 30;
+      acc.startedAt = new Date().toISOString();
+      acc.expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+      acc.status = 'active';
+    }
+  }
+  if (patch.status) acc.status = patch.status;
+  if (typeof patch.suspended === 'boolean') acc.suspended = patch.suspended;
+  await persistStore();
+  return acc;
+}
+
+export function listAllPayments(): PaymentLogRecord[] {
+  return loadStore().payments.slice(0, 200);
+}
+
+export function listAllTickets(): SupportTicketRecord[] {
+  return loadStore().tickets.slice(0, 200);
+}
+
+export async function updateTicketStatus(id: string, status: 'open' | 'resolved'): Promise<SupportTicketRecord | null> {
+  const store = loadStore();
+  const t = store.tickets.find((item) => item.id === id);
+  if (!t) return null;
+  t.status = status;
+  await persistStore();
+  return t;
+}
+
+export async function deleteBillingDataForUser(uid: string): Promise<void> {
+  const store = loadStore();
+  delete store.accounts[uid];
+  store.payments = store.payments.filter((p) => p.uid !== uid);
+  store.tickets = store.tickets.filter((t) => t.uid !== uid);
+  await persistStore();
+}

@@ -1,20 +1,21 @@
-import { Mic } from 'lucide-react';
-
-interface BrandMarkProps {
-  compact?: boolean;
-}
-
-export function BrandMark({ compact = false }: BrandMarkProps) {
+export function BrandMark({ size = 32 }: { size?: number }) {
   return (
-    <div className="flex items-center gap-2.5 shrink-0 select-none">
-      <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-500 via-purple-500 to-blue-600 flex items-center justify-center shrink-0">
-        <Mic className="w-4 h-4 text-white" strokeWidth={2.2} />
-      </div>
-      {!compact && (
-        <span className="text-base font-semibold tracking-tight text-white whitespace-nowrap shrink-0">
-          VoiceSpend AI
-        </span>
-      )}
-    </div>
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 36 36"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <rect width="36" height="36" rx="10" fill="#1d4ed8" />
+      <path
+        d="M11 22V14M15.5 25V11M20 20.5V15.5M24.5 23.5V12.5"
+        stroke="#ffffff"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+      />
+    </svg>
   );
 }

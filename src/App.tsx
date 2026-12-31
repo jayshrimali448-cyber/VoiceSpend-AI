@@ -1,409 +1,706 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Component, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { onAuthStateChanged, sendEmailVerification, signOut, type User as FirebaseUser } from 'firebase/auth';
 import {
   BarChart3,
+  Bell,
   CreditCard,
-  History,
   LayoutDashboard,
   LogOut,
   Menu,
   MessageSquare,
   Mic,
-  PlusCircle,
+  PiggyBank,
+  Receipt,
   Settings,
+  Shield,
+  Target,
+  TrendingUp,
+  User as UserIcon,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
-import { AddExpenseView } from './components/AddExpenseView';
-import { AnalyticsView } from './components/AnalyticsView';
-import { AssistantView } from './components/AssistantView';
-import { AuthScreen } from './components/AuthScreen';
+import { auth, testFirestoreConnection } from './lib/firebase';
+import {
+  fetchBudgets,
+  fetchIncome,
+  fetchReminders,
+  fetchSavingsGoals,
+  fetchTransactions,
+  fetchUserGroups,
+  getOrCreateUserProfile,
+  updateUserProfile,
+} from './lib/firestore';
+import { apiRequest } from './lib/api';
+import { getT } from './i18n';
+import type {
+  BillingStatusResponse,
+  BudgetRecord,
+  FinancialSnapshot,
+  GroupRecord,
+  IncomeRecord,
+  Language,
+  PageId,
+  ReminderRecord,
+  SavingsGoalRecord,
+  ThemeMode,
+  TransactionRecord,
+  UserProfile,
+} from './types';
+
 import { BrandMark } from './components/BrandMark';
-import { BudgetView } from './components/BudgetView';
-import { DashboardView } from './components/DashboardView';
-import { HistoryView } from './components/HistoryView';
 import { LanguageSelector } from './components/LanguageSelector';
-import { SettingsView } from './components/SettingsView';
-import { SubscriptionView } from './components/SubscriptionView';
-import { VoiceAssistantView } from './components/VoiceAssistantView';
-import { TRANSLATIONS } from './i18n/translations';
-import { ApiError, apiRequest, setAuthToken } from './lib/api';
-import type { AccessState, AppView, Expense, Language, MonthlySummary, UserProfile } from './types';
+import { ThemeToggle } from './components/ThemeToggle';
+import { LandingPage } from './components/LandingPage';
+import { FirebaseAuthPage } from './components/FirebaseAuthPage';
+import { MainDashboard } from './components/MainDashboard';
+import { ExpensesView } from './components/ExpensesView';
+import { IncomeView } from './components/IncomeView';
+import { VoiceTrackerView } from './components/VoiceTrackerView';
+import { GroupsView } from './components/GroupsView';
+import { BillScannerView } from './components/BillScannerView';
+import { AdvisorView } from './components/AdvisorView';
+import { BudgetsView } from './components/BudgetsView';
+import { GoalsView } from './components/GoalsView';
+import { ReportsView } from './components/ReportsView';
+import { RemindersView } from './components/RemindersView';
+import { BillingView } from './components/BillingView';
+import { ProfileSettingsView } from './components/ProfileSettingsView';
+import { AdminView } from './components/AdminView';
 
-const LANG_STORAGE_KEY = 'voicespend_lang';
+class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; message: string }> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
 
-function readStoredLanguage(): Language {
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error.message || 'Unexpected error occurred.' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#070c18] p-6 text-center">
+          <div className="max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0d1528] p-6 space-y-3">
+            <h1 className="text-lg font-bold text-slate-900 dark:text-white">Something went wrong</h1>
+            <p className="text-xs text-slate-500 break-words">{this.state.message.slice(0, 260)}</p>
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-semibold cursor-pointer"
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function getInitialTheme(): ThemeMode {
   try {
-    const val = localStorage.getItem(LANG_STORAGE_KEY);
-    if (val === 'en' || val === 'mr' || val === 'hi') return val;
+    const saved = localStorage.getItem('vs_theme');
+    if (saved === 'light' || saved === 'dark') return saved;
   } catch {
-    // ignore storage errors
+    // ignore
+  }
+  return 'dark';
+}
+
+function getInitialLang(): Language {
+  try {
+    const saved = localStorage.getItem('vs_lang');
+    const valid: Language[] = ['mr', 'hi', 'en', 'gu', 'ta', 'te', 'kn', 'bn', 'ml', 'pa'];
+    if (saved && valid.includes(saved as Language)) return saved as Language;
+  } catch {
+    // ignore
   }
   return 'en';
 }
 
-const EMPTY_SUMMARY: MonthlySummary = {
-  month: new Date().toISOString().slice(0, 7),
-  total: 0,
-  count: 0,
-  byCategory: {},
-  recent: [],
-};
+function AppShell() {
+  const [authReady, setAuthReady] = useState(false);
+  const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [page, setPage] = useState<PageId>('landing');
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [language, setLanguage] = useState<Language>(getInitialLang);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [dataLoading, setDataLoading] = useState(false);
+  const [expenseSearch, setExpenseSearch] = useState('');
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
 
-export default function App() {
-  const [language, setLanguage] = useState<Language>(readStoredLanguage);
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const [view, setView] = useState<AppView>('dashboard');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  // User data from Cloud Firestore
+  const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
+  const [income, setIncome] = useState<IncomeRecord[]>([]);
+  const [budgets, setBudgets] = useState<BudgetRecord[]>([]);
+  const [goals, setGoals] = useState<SavingsGoalRecord[]>([]);
+  const [reminders, setReminders] = useState<ReminderRecord[]>([]);
+  const [groups, setGroups] = useState<GroupRecord[]>([]);
+  const [billing, setBilling] = useState<BillingStatusResponse | null>(null);
 
-  const [expenses, setExpenses] = useState<Expense[]>([]);
-  const [summary, setSummary] = useState<MonthlySummary>(EMPTY_SUMMARY);
-  const [loadingData, setLoadingData] = useState(false);
-  const [toast, setToast] = useState<string>('');
-
-  const t = TRANSLATIONS[language];
-
-  const showToast = useCallback((message: string) => {
-    setToast(message);
-    setTimeout(() => {
-      setToast((prev) => (prev === message ? '' : prev));
-    }, 4000);
-  }, []);
-
-  const refreshExpenses = useCallback(async () => {
-    setLoadingData(true);
+  // Sync Tailwind v4 .dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
     try {
-      const res = await apiRequest<{
-        expenses: Expense[];
-        summary: MonthlySummary;
-        access: AccessState;
-      }>('/api/expenses');
-      setExpenses(res.expenses);
-      setSummary(res.summary);
-      setUser((prev) => (prev ? { ...prev, access: res.access } : prev));
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthToken(null);
-        setUser(null);
-      }
-    } finally {
-      setLoadingData(false);
+      localStorage.setItem('vs_theme', theme);
+    } catch {
+      // ignore
     }
-  }, []);
+  }, [theme]);
 
   useEffect(() => {
-    if (user) {
-      void refreshExpenses();
+    try {
+      localStorage.setItem('vs_lang', language);
+    } catch {
+      // ignore
     }
-  }, [user?.id, refreshExpenses]);
-
-  // Apply Devanagari lang attribute on root element for proper font shaping
-  useEffect(() => {
-    document.documentElement.lang = language === 'mr' ? 'mr' : language === 'hi' ? 'hi' : 'en';
   }, [language]);
 
-  async function handleLanguageChange(nextLang: Language) {
-    setLanguage(nextLang);
+  const loadBilling = useCallback(async () => {
     try {
-      localStorage.setItem(LANG_STORAGE_KEY, nextLang);
+      const res = await apiRequest<BillingStatusResponse>('/api/subscription/status');
+      setBilling(res);
     } catch {
-      // ignore
+      // keep existing state if transient network error
     }
-    if (user) {
-      try {
-        const res = await apiRequest<{ user: UserProfile }>('/api/settings', {
-          method: 'PATCH',
-          body: { language: nextLang },
-        });
-        setUser(res.user);
-      } catch {
-        // keep UI language updated even if network save fails transiently
+  }, []);
+
+  const loadAllUserData = useCallback(async (uid: string) => {
+    setDataLoading(true);
+    try {
+      const [txs, incs, buds, gls, rems, grps] = await Promise.all([
+        fetchTransactions(uid),
+        fetchIncome(uid),
+        fetchBudgets(uid),
+        fetchSavingsGoals(uid),
+        fetchReminders(uid),
+        fetchUserGroups(uid),
+      ]);
+      setTransactions(txs);
+      setIncome(incs);
+      setBudgets(buds);
+      setGoals(gls);
+      setReminders(rems);
+      setGroups(grps);
+      await loadBilling();
+    } catch (err) {
+      console.error('Failed loading user data:', err);
+    } finally {
+      setDataLoading(false);
+    }
+  }, [loadBilling]);
+
+  useEffect(() => {
+    void testFirestoreConnection();
+    const unsub = onAuthStateChanged(auth, async (u) => {
+      setFbUser(u);
+      if (u) {
+        try {
+          const prof = await getOrCreateUserProfile({
+            uid: u.uid,
+            email: u.email || '',
+            name: u.displayName || u.email?.split('@')[0] || 'User',
+            photoUrl: u.photoURL,
+            preferredLanguage: getInitialLang(),
+            preferredTheme: getInitialTheme(),
+          });
+          setProfile(prof);
+          setLanguage(prof.language || getInitialLang());
+          setTheme(prof.theme || getInitialTheme());
+          setPage((prev) => (prev === 'landing' || prev === 'login' || prev === 'signup' || prev === 'forgot' ? 'dashboard' : prev));
+          await loadAllUserData(u.uid);
+        } catch (err) {
+          console.error('Profile init failed:', err);
+        }
+      } else {
+        setProfile(null);
+        setTransactions([]);
+        setIncome([]);
+        setBudgets([]);
+        setGoals([]);
+        setReminders([]);
+        setGroups([]);
+        setBilling(null);
+        setSelectedGroupId(null);
+        setPage((prev) => (prev === 'login' || prev === 'signup' || prev === 'forgot' ? prev : 'landing'));
       }
-    }
-  }
+      setAuthReady(true);
+    });
+    return unsub;
+  }, [loadAllUserData]);
 
-  function handleAuthenticated(authenticatedUser: UserProfile) {
-    setUser(authenticatedUser);
-    const preferred = authenticatedUser.settings.language;
-    setLanguage(preferred);
-    try {
-      localStorage.setItem(LANG_STORAGE_KEY, preferred);
-    } catch {
-      // ignore
-    }
-    // Automatically show subscription page when the 30-day free trial has ended
-    if (!authenticatedUser.access.hasAccess) {
-      setView('subscription');
-    } else {
-      setView('dashboard');
-    }
-  }
+  const handleLanguageChange = useCallback(
+    async (lang: Language) => {
+      setLanguage(lang);
+      if (fbUser) {
+        try {
+          await updateUserProfile(fbUser.uid, { language: lang });
+          setProfile((p) => (p ? { ...p, language: lang } : p));
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [fbUser]
+  );
 
-  async function handleLogout() {
-    try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
-    } catch {
-      // ignore
-    }
-    setAuthToken(null);
-    setUser(null);
-    setExpenses([]);
-    setSummary(EMPTY_SUMMARY);
-    setView('dashboard');
-    setMobileMenuOpen(false);
-  }
+  const handleThemeChange = useCallback(
+    async (next: ThemeMode) => {
+      setTheme(next);
+      if (fbUser) {
+        try {
+          await updateUserProfile(fbUser.uid, { theme: next });
+          setProfile((p) => (p ? { ...p, theme: next } : p));
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [fbUser]
+  );
 
-  function handleSubscriptionRequired() {
-    showToast(t.common.subRequiredToast);
-    setView('subscription');
-    if (user) {
-      void refreshExpenses();
-    }
-  }
+  const snapshot = useMemo<FinancialSnapshot>(() => {
+    const now = new Date();
+    const curMonth = now.toISOString().slice(0, 7);
+    const prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevMonth = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
 
-  function navigateTo(nextView: AppView) {
-    if (!user) return;
-    // Block paid/trial-gated entry screens when trial expired; keep History & Settings open
-    if (
-      !user.access.hasAccess &&
-      (nextView === 'voice' || nextView === 'add' || nextView === 'assistant')
-    ) {
-      showToast(t.common.subRequiredToast);
-      setView('subscription');
-      setMobileMenuOpen(false);
-      return;
-    }
-    setView(nextView);
-    setMobileMenuOpen(false);
-  }
+    const curTx = transactions.filter((x) => x.date.startsWith(curMonth));
+    const prevTx = transactions.filter((x) => x.date.startsWith(prevMonth));
+    const curInc = income.filter((x) => x.date.startsWith(curMonth));
 
-  if (!user) {
+    const monthlyExpenses = curTx.reduce((s, r) => s + r.amount, 0);
+    const lastMonthExpenses = prevTx.reduce((s, r) => s + r.amount, 0);
+    const monthlyIncome = curInc.reduce((s, r) => s + r.amount, 0);
+    const monthlyBudget = profile?.monthlyBudget ?? 15000;
+    const byCategory: Record<string, number> = {};
+    for (const tx of curTx) {
+      byCategory[tx.category] = (byCategory[tx.category] || 0) + tx.amount;
+    }
+
+    return {
+      monthLabel: curMonth,
+      monthlyIncome,
+      monthlyExpenses,
+      lastMonthExpenses,
+      totalSavings: monthlyIncome - monthlyExpenses,
+      monthlyBudget,
+      remainingBudget: monthlyBudget - monthlyExpenses,
+      byCategory,
+      recentExpenses: transactions.slice(0, 15).map((x) => ({
+        description: x.description,
+        amount: x.amount,
+        category: x.category,
+        date: x.date,
+        paymentMethod: x.paymentMethod,
+      })),
+      recentIncome: income.slice(0, 10).map((x) => ({
+        description: x.description,
+        amount: x.amount,
+        source: x.source,
+        date: x.date,
+      })),
+      upcomingReminders: reminders
+        .filter((r) => !r.paid)
+        .slice(0, 10)
+        .map((r) => ({ title: r.title, amount: r.amount, dueDate: r.dueDate })),
+      goalsSummary: goals.slice(0, 10).map((g) => ({
+        title: g.title,
+        currentAmount: g.currentAmount,
+        targetAmount: g.targetAmount,
+        targetDate: g.targetDate,
+      })),
+    };
+  }, [transactions, income, reminders, goals, profile]);
+
+  const t = getT(language);
+  const planId = billing?.effectivePlan || 'free';
+  const isAdmin = Boolean(billing?.isAdmin);
+
+  if (!authReady) {
     return (
-      <AuthScreen
-        language={language}
-        onLanguageChange={(lang) => void handleLanguageChange(lang)}
-        onAuthenticated={handleAuthenticated}
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#070c18] text-slate-600 dark:text-slate-300 text-sm">
+        Loading VoiceSpend AI...
+      </div>
+    );
+  }
+
+  // Unauthenticated routes
+  if (!fbUser || !profile) {
+    if (page === 'login' || page === 'signup' || page === 'forgot') {
+      return (
+        <FirebaseAuthPage
+          mode={page}
+          language={language}
+          theme={theme}
+          onLanguageChange={(l) => setLanguage(l)}
+          onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+          onNavigate={setPage}
+        />
+      );
+    }
+    return (
+      <LandingPage
+        theme={theme}
+        onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+        onNavigate={setPage}
       />
     );
   }
 
-  // Strictly hide Subscription nav item during the entire 30-day free trial!
-  const navItems: Array<{ id: AppView; label: string; icon: typeof LayoutDashboard }> = [
+  const navItems: Array<{ id: PageId; label: string; icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard },
     { id: 'voice', label: t.nav.voice, icon: Mic },
-    { id: 'add', label: t.nav.addExpense, icon: PlusCircle },
-    { id: 'history', label: t.nav.history, icon: History },
-    { id: 'budget', label: t.nav.budget, icon: Wallet },
-    { id: 'analytics', label: t.nav.analytics, icon: BarChart3 },
-    { id: 'assistant', label: t.nav.assistant, icon: MessageSquare },
+    { id: 'expenses', label: t.nav.expenses, icon: Wallet },
+    { id: 'income', label: t.nav.income, icon: TrendingUp },
+    { id: 'groups', label: t.nav.groups, icon: Users },
+    { id: 'scanner', label: t.nav.scanner, icon: Receipt },
+    { id: 'advisor', label: t.nav.advisor, icon: MessageSquare },
+    { id: 'budgets', label: t.nav.budgets, icon: PiggyBank },
+    { id: 'goals', label: t.nav.goals, icon: Target },
+    { id: 'reports', label: t.nav.reports, icon: BarChart3 },
+    { id: 'reminders', label: t.nav.reminders, icon: Bell },
+    { id: 'plans', label: t.nav.plans, icon: CreditCard },
+    { id: 'payments', label: t.nav.payments, icon: CreditCard },
+    { id: 'profile', label: t.nav.profile, icon: UserIcon },
     { id: 'settings', label: t.nav.settings, icon: Settings },
-    ...(!user.access.inTrial
-      ? [{ id: 'subscription' as AppView, label: t.nav.subscription, icon: CreditCard }]
-      : []),
   ];
 
-  // Ensure users in trial cannot view the subscription screen
-  const activeView: AppView = user.access.inTrial && view === 'subscription' ? 'dashboard' : view;
+  if (isAdmin) {
+    navItems.push({ id: 'admin', label: t.nav.admin, icon: Shield });
+  }
+
+  const navigate = (next: PageId) => {
+    if (next !== 'groups' && next !== 'group-detail') setSelectedGroupId(null);
+    setPage(next);
+    setDrawerOpen(false);
+  };
 
   return (
-    <div className="min-h-screen bg-navy-950 text-slate-100 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-slate-50 dark:bg-[#070c18] text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-navy-900 border-r border-slate-800/80 z-30">
-        <div className="h-16 px-5 flex items-center border-b border-slate-800/80">
-          <BrandMark />
+      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0a1020] no-print">
+        <div className="h-16 px-5 flex items-center gap-2.5 border-b border-slate-200 dark:border-slate-800">
+          <BrandMark size={28} />
+          <span className="text-base font-bold tracking-tight whitespace-nowrap">VoiceSpend AI</span>
         </div>
-
-        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto scrollbar-thin">
+        <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto scrollbar-thin">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const active = activeView === item.id;
+            const active = page === item.id || (page === 'group-detail' && item.id === 'groups');
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => navigateTo(item.id)}
-                className={`w-full px-3 py-2.5 rounded-lg text-sm font-medium flex items-center gap-3 transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+                onClick={() => navigate(item.id)}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
                   active
-                    ? 'bg-royal-600/15 text-white border border-royal-500/30'
-                    : 'text-slate-300 hover:text-white hover:bg-navy-850 border border-transparent'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-royal-500' : 'text-slate-400'}`} />
+                <Icon className="w-4 h-4 shrink-0" />
                 <span className="truncate">{item.label}</span>
               </button>
             );
           })}
         </nav>
-
-        <div className="p-3 border-t border-slate-800/80">
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800">
           <button
             type="button"
-            onClick={() => void handleLogout()}
-            className="w-full px-3 py-2.5 rounded-lg text-sm font-medium text-slate-300 hover:text-red-300 hover:bg-navy-850 flex items-center gap-3 transition-colors cursor-pointer"
+            onClick={() => void signOut(auth)}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
           >
-            <LogOut className="w-4 h-4 text-slate-400 shrink-0" />
-            <span className="truncate">{t.nav.logout}</span>
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>{t.nav.logout}</span>
           </button>
         </div>
       </aside>
 
       {/* Mobile Drawer */}
-      {mobileMenuOpen && (
+      {drawerOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-black/60"
-            onClick={() => setMobileMenuOpen(false)}
-            aria-hidden="true"
-          />
-          <aside className="relative w-72 max-w-[82vw] bg-navy-900 border-r border-slate-800 flex flex-col h-full">
-            <div className="h-16 px-5 flex items-center justify-between border-b border-slate-800">
-              <BrandMark />
-              <button
-                type="button"
-                aria-label={t.common.close}
-                onClick={() => setMobileMenuOpen(false)}
-                className="p-2 rounded-lg text-slate-400 hover:text-white cursor-pointer"
-              >
+          <div className="fixed inset-0 bg-slate-950/60" onClick={() => setDrawerOpen(false)} />
+          <aside className="relative z-10 w-64 max-w-[80vw] bg-white dark:bg-[#0a1020] h-full flex flex-col border-r border-slate-200 dark:border-slate-800">
+            <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <BrandMark size={24} />
+                <span className="font-bold text-sm">VoiceSpend AI</span>
+              </div>
+              <button type="button" onClick={() => setDrawerOpen(false)} className="p-1.5 cursor-pointer" aria-label="Close menu">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+            <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
               {navItems.map((item) => {
                 const Icon = item.icon;
-                const active = activeView === item.id;
+                const active = page === item.id;
                 return (
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => navigateTo(item.id)}
-                    className={`w-full px-3 py-2.5 rounded-lg text-sm font-medium flex items-center gap-3 cursor-pointer ${
-                      active
-                        ? 'bg-royal-600/15 text-white border border-royal-500/30'
-                        : 'text-slate-300 hover:text-white hover:bg-navy-850 border border-transparent'
+                    onClick={() => navigate(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium cursor-pointer ${
+                      active ? 'bg-blue-600 text-white' : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-royal-500' : 'text-slate-400'}`} />
+                    <Icon className="w-4 h-4 shrink-0" />
                     <span className="truncate">{item.label}</span>
                   </button>
                 );
               })}
             </nav>
-            <div className="p-3 border-t border-slate-800">
+            <div className="p-3 border-t border-slate-200 dark:border-slate-800">
               <button
                 type="button"
-                onClick={() => void handleLogout()}
-                className="w-full px-3 py-2.5 rounded-lg text-sm font-medium text-slate-300 hover:text-red-300 flex items-center gap-3 cursor-pointer"
+                onClick={() => void signOut(auth)}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
-                <LogOut className="w-4 h-4 shrink-0" />
-                <span>{t.nav.logout}</span>
+                <LogOut className="w-4 h-4" /> {t.nav.logout}
               </button>
             </div>
           </aside>
         </div>
       )}
 
-      {/* Main Column */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Top Navigation Bar */}
-        <header className="sticky top-0 z-20 h-16 bg-navy-950/90 backdrop-blur border-b border-slate-800/80 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header className="sticky top-0 z-20 h-14 px-4 lg:px-8 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0a1020]/95 backdrop-blur-sm flex items-center justify-between gap-4 no-print">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              aria-label="Open navigation menu"
-              onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-lg text-slate-300 hover:text-white hover:bg-navy-850 cursor-pointer shrink-0"
+              onClick={() => setDrawerOpen(true)}
+              className="lg:hidden p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              aria-label="Open menu"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="lg:hidden">
-              <BrandMark compact />
-            </div>
-            <span className="hidden sm:inline text-sm font-medium text-slate-300 truncate">
-              {navItems.find((n) => n.id === activeView)?.label}
+            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+              {navItems.find((i) => i.id === page)?.label || t.nav.dashboard}
             </span>
           </div>
-
-          <LanguageSelector value={language} onChange={(lang) => void handleLanguageChange(lang)} />
+          <div className="flex items-center gap-2 shrink-0">
+            <LanguageSelector value={language} onChange={(l) => void handleLanguageChange(l)} planId={planId} compact />
+            <ThemeToggle theme={theme} onToggle={() => void handleThemeChange(theme === 'dark' ? 'light' : 'dark')} />
+          </div>
         </header>
 
-        {/* Main Viewport */}
-        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-          {toast && (
-            <div
-              role="status"
-              className="mb-6 p-3.5 rounded-xl bg-navy-900 border border-royal-500/40 text-sm text-slate-100"
+        {/* Email verification notice */}
+        {!fbUser.emailVerified && (
+          <div className="px-4 lg:px-8 py-2.5 bg-amber-50 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-900/60 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200 no-print">
+            <span>{t.auth.verifyEmailBanner}</span>
+            <button
+              type="button"
+              onClick={() => void sendEmailVerification(fbUser)}
+              className="font-semibold underline cursor-pointer"
             >
-              {toast}
-            </div>
+              {t.auth.resendVerification}
+            </button>
+          </div>
+        )}
+
+        <main className="flex-1 p-4 lg:p-8 pb-24 lg:pb-10 max-w-7xl w-full mx-auto">
+          {dataLoading && transactions.length === 0 && (
+            <p className="text-xs text-slate-500 mb-4">{t.common.loading}</p>
           )}
 
-          {loadingData && expenses.length === 0 && activeView === 'dashboard' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 animate-pulse">
-              {[0, 1, 2, 3].map((idx) => (
-                <div key={idx} className="h-28 rounded-xl bg-navy-900 border border-slate-800" />
-              ))}
-            </div>
-          ) : activeView === 'dashboard' ? (
-            <DashboardView
+          {page === 'dashboard' && (
+            <MainDashboard
               language={language}
-              userName={user.name}
-              monthlyBudget={user.settings.monthlyBudget}
-              summary={summary}
-              expenses={expenses}
-              hasAccess={user.access.hasAccess}
-              onNavigate={navigateTo}
+              transactions={transactions}
+              income={income}
+              groups={groups}
+              reminders={reminders}
+              monthlyBudget={profile.monthlyBudget ?? 15000}
+              onNavigate={navigate}
             />
-          ) : activeView === 'voice' ? (
-            <VoiceAssistantView
+          )}
+
+          {page === 'expenses' && (
+            <ExpensesView
+              uid={profile.uid}
               language={language}
-              onExpenseSaved={refreshExpenses}
-              onGoToManual={() => navigateTo('add')}
-              onSubscriptionRequired={handleSubscriptionRequired}
+              planId={planId}
+              transactions={transactions}
+              initialSearch={expenseSearch}
+              onRefresh={() => loadAllUserData(profile.uid)}
+              onNavigate={navigate}
             />
-          ) : activeView === 'add' ? (
-            <AddExpenseView
+          )}
+
+          {page === 'income' && (
+            <IncomeView
+              uid={profile.uid}
               language={language}
-              onExpenseSaved={refreshExpenses}
-              onSubscriptionRequired={handleSubscriptionRequired}
-              onCancel={() => navigateTo('dashboard')}
+              income={income}
+              onRefresh={() => loadAllUserData(profile.uid)}
             />
-          ) : activeView === 'history' ? (
-            <HistoryView
+          )}
+
+          {page === 'voice' && (
+            <VoiceTrackerView
+              uid={profile.uid}
               language={language}
-              expenses={expenses}
-              hasAccess={user.access.hasAccess}
-              onExpenseDeleted={refreshExpenses}
-              onSubscriptionRequired={handleSubscriptionRequired}
+              snapshot={snapshot}
+              voiceCount={billing?.account.voiceCount || 0}
+              voiceLimit={billing?.account.voiceLimit ?? 10}
+              onRefresh={() => loadAllUserData(profile.uid)}
+              onVoiceSearch={(q) => {
+                setExpenseSearch(q);
+                setPage('expenses');
+              }}
+              onNavigate={navigate}
             />
-          ) : activeView === 'budget' ? (
-            <BudgetView
+          )}
+
+          {(page === 'groups' || page === 'group-detail') && (
+            <GroupsView
+              user={profile}
               language={language}
-              monthlyBudget={user.settings.monthlyBudget}
-              summary={summary}
-              onUserUpdated={setUser}
+              planId={planId}
+              groups={groups}
+              selectedGroupId={selectedGroupId}
+              onSelectGroup={(id) => {
+                setSelectedGroupId(id);
+                setPage(id ? 'group-detail' : 'groups');
+              }}
+              onRefreshGroups={() => loadAllUserData(profile.uid)}
+              onNavigate={navigate}
             />
-          ) : activeView === 'analytics' ? (
-            <AnalyticsView language={language} expenses={expenses} summary={summary} />
-          ) : activeView === 'assistant' ? (
-            <AssistantView language={language} onSubscriptionRequired={handleSubscriptionRequired} />
-          ) : activeView === 'settings' ? (
-            <SettingsView
-              user={user}
+          )}
+
+          {page === 'scanner' && (
+            <BillScannerView
+              uid={profile.uid}
               language={language}
-              onLanguageChange={(lang) => void handleLanguageChange(lang)}
-              onUserUpdated={setUser}
-              onOpenSubscription={() => navigateTo('subscription')}
-              onLogout={() => void handleLogout()}
+              planId={planId}
+              isAdmin={isAdmin}
+              onRefresh={() => loadAllUserData(profile.uid)}
+              onNavigate={navigate}
             />
-          ) : activeView === 'subscription' && !user.access.inTrial ? (
-            <SubscriptionView
+          )}
+
+          {page === 'advisor' && (
+            <AdvisorView
               language={language}
-              user={user}
-              onUserUpdated={setUser}
-              onViewHistory={() => navigateTo('history')}
+              planId={planId}
+              isAdmin={isAdmin}
+              snapshot={snapshot}
+              onNavigate={navigate}
             />
-          ) : null}
+          )}
+
+          {page === 'budgets' && (
+            <BudgetsView
+              uid={profile.uid}
+              language={language}
+              monthlyBudget={profile.monthlyBudget ?? 15000}
+              savingsTarget={profile.savingsTarget ?? 5000}
+              budgets={budgets}
+              transactions={transactions}
+              onRefresh={() => loadAllUserData(profile.uid)}
+            />
+          )}
+
+          {page === 'goals' && (
+            <GoalsView
+              uid={profile.uid}
+              language={language}
+              goals={goals}
+              onRefresh={() => loadAllUserData(profile.uid)}
+            />
+          )}
+
+          {page === 'reports' && (
+            <ReportsView
+              language={language}
+              planId={planId}
+              isAdmin={isAdmin}
+              transactions={transactions}
+              income={income}
+              onNavigate={navigate}
+            />
+          )}
+
+          {page === 'reminders' && (
+            <RemindersView
+              uid={profile.uid}
+              language={language}
+              reminders={reminders}
+              onRefresh={() => loadAllUserData(profile.uid)}
+            />
+          )}
+
+          {(page === 'plans' || page === 'payments') && (
+            <BillingView
+              tab={page}
+              language={language}
+              billing={billing}
+              onRefreshBilling={loadBilling}
+            />
+          )}
+
+          {(page === 'profile' || page === 'settings') && (
+            <ProfileSettingsView
+              tab={page}
+              user={profile}
+              language={language}
+              theme={theme}
+              planId={planId}
+              transactions={transactions}
+              income={income}
+              budgets={budgets}
+              goals={goals}
+              reminders={reminders}
+              onLanguageChange={(l) => void handleLanguageChange(l)}
+              onThemeChange={(next) => void handleThemeChange(next)}
+              onRefresh={() => loadAllUserData(profile.uid)}
+            />
+          )}
+
+          {page === 'admin' && isAdmin && <AdminView language={language} />}
         </main>
+
+        {/* Mobile Bottom Navigation (compact <= 56px, total sticky < 15% of viewport) */}
+        <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-20 h-14 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0a1020] grid grid-cols-5 no-print">
+          {(
+            [
+              ['dashboard', LayoutDashboard, t.nav.dashboard],
+              ['expenses', Wallet, t.nav.expenses],
+              ['voice', Mic, 'Voice'],
+              ['groups', Users, t.nav.groups],
+              ['settings', Settings, t.nav.settings],
+            ] as Array<[PageId, typeof LayoutDashboard, string]>
+          ).map(([id, Icon, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => navigate(id)}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+                page === id ? 'text-blue-600 dark:text-blue-400' : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span className="truncate max-w-[64px]">{label}</span>
+            </button>
+          ))}
+        </nav>
       </div>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppShell />
+    </ErrorBoundary>
   );
 }

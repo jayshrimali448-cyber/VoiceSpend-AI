@@ -1,20 +1,11 @@
-// Auth token is held strictly in JS memory (never stored in localStorage or sessionStorage).
-let authToken: string | null = null;
-
-export function setAuthToken(token: string | null): void {
-  authToken = token;
-}
-
-export function getAuthToken(): string | null {
-  return authToken;
-}
+import { auth } from './firebase';
 
 export class ApiError extends Error {
   status: number;
   code: string;
-  data: Record<string, unknown>;
+  data?: unknown;
 
-  constructor(status: number, code: string, data: Record<string, unknown> = {}) {
+  constructor(status: number, code: string, data?: unknown) {
     super(code);
     this.status = status;
     this.code = code;
@@ -24,39 +15,37 @@ export class ApiError extends Error {
 
 export async function apiRequest<T>(
   path: string,
-  options: { method?: string; body?: unknown } = {}
+  options: { method?: string; body?: unknown; authRequired?: boolean } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {};
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
-  if (authToken) {
-    headers['Authorization'] = `Bearer ${authToken}`;
+  if (options.authRequired !== false) {
+    const user = auth.currentUser;
+    if (!user) {
+      throw new ApiError(401, 'UNAUTHORIZED');
+    }
+    const token = await user.getIdToken();
+    headers.Authorization = `Bearer ${token}`;
   }
 
-  let response: Response;
+  const res = await fetch(path, {
+    method: options.method || (options.body !== undefined ? 'POST' : 'GET'),
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
   try {
-    response = await fetch(path, {
-      method: options.method ?? 'GET',
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
+    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   } catch {
-    throw new ApiError(0, 'NETWORK_ERROR');
+    json = {};
   }
 
-  const text = await response.text();
-  let data: Record<string, unknown> = {};
-  try {
-    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch {
-    data = {};
+  if (!res.ok) {
+    throw new ApiError(res.status, String(json.error || `HTTP_${res.status}`), json);
   }
-
-  if (!response.ok) {
-    const code = typeof data.error === 'string' ? data.error : 'SERVER_ERROR';
-    throw new ApiError(response.status, code, data);
-  }
-
-  return data as T;
+  return json as T;
 }
